@@ -27,5 +27,7 @@
     "typescript": "~5.9",
     "vite": "^7"
   },
-  "devDependencies": {}
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1"
+  }
 }
