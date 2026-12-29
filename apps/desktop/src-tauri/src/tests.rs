@@ -1,7 +1,33 @@
 use crate::connection::{classify_connection_transition, ConnectionPhase, ReconnectState};
 use crate::protocol::{parse_response, HostCommand, NdjsonParser, ProtocolError};
-use crate::serial::{rank_ports, PortCandidate};
+use crate::serial::{open_port, rank_ports, write_command, PortCandidate};
 use crate::storage::Storage;
+
+#[test]
+fn default_capability_has_only_minimal_event_permissions_for_main_window() {
+    let capability: serde_json::Value =
+        serde_json::from_str(include_str!("../capabilities/default.json"))
+            .expect("default capability must be valid JSON");
+
+    assert_eq!(capability["windows"], serde_json::json!(["main"]));
+    assert_eq!(
+        capability["permissions"],
+        serde_json::json!(["core:event:allow-listen", "core:event:allow-unlisten"])
+    );
+    assert!(capability.get("scopes").is_none());
+
+    let permissions = capability["permissions"]
+        .as_array()
+        .expect("permissions must be an array");
+    let allowed = ["core:event:allow-listen", "core:event:allow-unlisten"];
+    assert!(permissions.iter().all(|permission| permission
+        .as_str()
+        .is_some_and(|value| allowed.contains(&value))));
+    assert!(permissions.iter().all(|permission| {
+        let value = permission.as_str().expect("permission must be a string");
+        !value.contains('*') && value != "core:default" && !value.contains("event:allow-emit")
+    }));
+}
 
 #[test]
 fn reconnect_backoff_is_one_two_then_five_seconds() {
@@ -91,6 +117,109 @@ fn ndjson_parser_returns_every_line_from_a_chunk() {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     assert_eq!(lines, vec!["{\"a\":1}", "{\"b\":2}"]);
+}
+
+#[test]
+fn ndjson_parser_handles_one_byte_fragmentation_crlf_and_recovery() {
+    let input = b"{\"ok\":true,\"ssr\":0,\"pulse_active\":false,\"watchdog_ms\":0,\"uptime_ms\":1,\"fault\":\"\"}\r\nnot-json\n{\"ok\":false,\"ssr\":1,\"pulse_active\":false,\"watchdog_ms\":0,\"uptime_ms\":2,\"fault\":\"\"}\r\n";
+    let mut parser = NdjsonParser::default();
+    let mut lines = Vec::new();
+    for byte in input {
+        lines.extend(parser.push(std::slice::from_ref(byte)));
+    }
+    let lines = lines
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("fragments should form valid lines");
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].contains("\"ok\":true"));
+    assert_eq!(lines[1], "not-json");
+    assert!(lines[2].contains("\"ok\":false"));
+    assert!(parse_response(&lines[0]).is_ok());
+    assert!(parse_response(&lines[1]).is_err());
+    assert!(parse_response(&lines[2]).is_ok());
+}
+
+#[test]
+fn ndjson_parser_recovers_after_malformed_utf8_and_truncated_lines() {
+    let mut parser = NdjsonParser::default();
+    let output = parser.push(b"\xff\n{\"ok\":true}\npartial");
+    assert!(matches!(
+        output.as_slice(),
+        [Err(ProtocolError::InvalidUtf8), Ok(_)]
+    ));
+    let completed = parser.push(b"\n");
+    assert_eq!(completed[0].as_deref().ok(), Some("partial"));
+    assert!(parser.push(b"{\"ok\":").is_empty());
+}
+
+#[test]
+fn ndjson_parser_limits_then_recovers_at_next_line() {
+    let mut parser = NdjsonParser::new(4);
+    assert!(matches!(
+        parser.push(b"12345").as_slice(),
+        [Err(ProtocolError::LineTooLong)]
+    ));
+    assert!(parser.push(b"ignored\n").is_empty());
+    assert_eq!(parser.push(b"next\n")[0].as_deref().ok(), Some("next"));
+}
+
+#[cfg(unix)]
+#[test]
+fn serialport_pty_transports_ndjson_without_toggling_modem_control() {
+    use serialport::SerialPort;
+    use std::io::{Read, Write};
+
+    let (mut peer, slave) = serialport::TTYPort::pair().expect("PTY pair");
+    let path = slave.name().expect("PTY slave path");
+    let mut opened = open_port(&path).expect("open PTY");
+    write_command(opened.as_mut(), &HostCommand::Ping).expect("write command");
+
+    let mut command = [0; 32];
+    let count = peer.read(&mut command).expect("read command from PTY");
+    assert_eq!(&command[..count], b"{\"cmd\":\"PING\"}\n");
+
+    peer.write_all(b"{\"ok\":true,\"ssr\":0,\"pulse_active\":false,")
+        .unwrap();
+    peer.write_all(b"\"watchdog_ms\":0,\"uptime_ms\":1,\"fault\":\"\"}\r\n")
+        .unwrap();
+    let mut response = Vec::new();
+    loop {
+        let mut chunk = [0; 8];
+        match opened.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => response.extend_from_slice(&chunk[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => break,
+            Err(error) => panic!("read response: {error}"),
+        }
+    }
+    let parsed = NdjsonParser::default().push(&response);
+    let line = parsed[0].as_deref().expect("parse response");
+    assert!(parse_response(line).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn serialport_pty_disconnect_returns_clean_eof() {
+    use serialport::SerialPort;
+    use std::io::Read;
+
+    let (_host, peer) = serialport::TTYPort::pair().expect("PTY pair");
+    let mut opened = open_port(&peer.name().expect("PTY path")).expect("open PTY");
+    drop(peer);
+
+    let mut buffer = [0; 1];
+    match opened.read(&mut buffer) {
+        Ok(0) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {}
+        Err(error) => panic!("unexpected disconnect error: {error}"),
+        Ok(_) => panic!("unexpected data after disconnect"),
+    }
 }
 
 #[test]
