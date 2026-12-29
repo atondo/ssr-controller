@@ -30,6 +30,10 @@ firmware/esp32/.pio/
 # OpenCode caches & test artifacts
 .opencode/cache/
 .gitnexus/
+.agents/
+.claude/
+CLAUDE.md
+*.tsbuildinfo
 playwright-report/
 test-results/
 *.log
