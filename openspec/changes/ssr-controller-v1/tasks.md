@@ -2,16 +2,16 @@
 
 ## Firmware
 
-- [ ] Scaffold `firmware/esp32/` with PlatformIO Arduino configuration for ESP32-C3, DIO flash mode, USB-CDC-on-boot, 115200 monitor, and ArduinoJson v7.
-- [ ] Add the `GPIO4` safe boot sequence: write `LOW` before selecting `OUTPUT`.
-- [ ] Configure `GPIO8` as a status-only mirror LED and keep it out of the SSR control path.
-- [ ] Add `Serial.setTxTimeoutMs(0)` and a bounded, non-blocking `\n`-terminated NDJSON input parser.
-- [ ] Implement response serialization with `ok`, `ssr`, `pulse_active`, `watchdog_ms`, `uptime_ms`, `fault`, and optional `error`.
-- [ ] Implement `PING` and `STATUS` handlers without side effects on relay state.
-- [ ] Implement validated `SET` (`0|1`) and single `PULSE` (`1..600000 ms`) handling.
-- [ ] Implement `WATCHDOG` (`0..60000 ms`) with default `0` and safe-off behavior on expiry.
-- [ ] Use unsigned, overflow-safe elapsed-time checks for all `millis()` timers.
-- [ ] Ensure active pulse expiry sets the SSR `LOW` after USB disconnect and prevents overlapping pulses.
+- [x] Scaffold `firmware/esp32/` with PlatformIO Arduino configuration for ESP32-C3, DIO flash mode, USB-CDC-on-boot, 115200 monitor, and ArduinoJson v7.
+- [x] Add the `GPIO4` safe boot sequence: write `LOW` before selecting `OUTPUT`.
+- [x] Configure `GPIO8` as a status-only mirror LED and keep it out of the SSR control path.
+- [x] Add `Serial.setTxTimeoutMs(0)` and a bounded, non-blocking `\n`-terminated NDJSON input parser.
+- [x] Implement response serialization with `ok`, `ssr`, `pulse_active`, `watchdog_ms`, `uptime_ms`, `fault`, and optional `error`.
+- [x] Implement `PING` and `STATUS` handlers without side effects on relay state.
+- [x] Implement validated `SET` (`0|1`) and single `PULSE` (`1..600000 ms`) handling.
+- [x] Implement `WATCHDOG` (`0..60000 ms`) with default `0` and safe-off behavior on expiry.
+- [x] Use unsigned, overflow-safe elapsed-time checks for all `millis()` timers.
+- [x] Ensure active pulse expiry sets the SSR `LOW` after USB disconnect and prevents overlapping pulses.
 - [ ] Add focused unit or host-side protocol/timing checks where supported by the firmware toolchain.
 
 ## Rust Backend / SQLite
@@ -35,33 +35,33 @@
 
 ## Frontend UI
 
-- [ ] Scaffold React, TypeScript, Vite, and Tailwind CSS in the Tauri application.
-- [ ] Add only the required shadcn/ui components: `Button`, `Card`, `Badge`, `Select`, `Switch`, `Table`, and `Dialog`.
-- [ ] Add `lucide-react` icons for compact status and action controls.
-- [ ] Add port selection, connect, and manual disconnect controls with clear connection state.
-- [ ] Show SSR state, pulse-active state, watchdog interval, uptime, and firmware fault.
-- [ ] Add direct safe state control and an optional watchdog selector with `Off`, `5 s`, `15 s`, and `30 s`.
-- [ ] Add one pulse form constrained to `1..600000 ms` and disable it while a pulse is active.
-- [ ] Display recent events from SQLite in the event table.
-- [ ] Render actionable busy-port and permission-denied messages.
-- [ ] Subscribe to Tauri status, connection, and fault events without polling as the primary update path.
+- [x] Scaffold React, TypeScript, Vite, and Tailwind CSS in the Tauri application.
+- [x] Add only the required shadcn/ui components: `Button`, `Card`, `Badge`, `Select`, `Switch`, `Table`, and `Dialog`.
+- [x] Add `lucide-react` icons for compact status and action controls.
+- [x] Add port selection, connect, and manual disconnect controls with clear connection state.
+- [x] Show SSR state, pulse-active state, watchdog interval, uptime, and firmware fault.
+- [x] Add direct safe state control and an optional watchdog selector with `Off`, `5 s`, `15 s`, and `30 s`.
+- [x] Add one pulse form constrained to `1..600000 ms` and disable it while a pulse is active.
+- [x] Display recent events from SQLite in the event table.
+- [x] Render actionable busy-port and permission-denied messages.
+- [x] Subscribe to Tauri status, connection, and fault events without polling as the primary update path.
 - [ ] Add frontend unit/type tests for UI mappings and duration bounds where the scaffold supports them.
 
 ## Docs / Safety
 
-- [ ] Add or update `docs/architecture-wiring.excalidraw` with the ESP32-C3 Super Mini, `GPIO4`, `1 kOhm` NPN base resistor, `10 kOhm` pull-down, NPN, SSR-40 DA, `5 V`, ground, and `GPIO8` status LED.
-- [ ] Document native USB-CDC, 115200-baud NDJSON, supported commands, response fields, and reconnect behavior.
-- [ ] Mark restricted SSR pins `GPIO2`, `GPIO8`, `GPIO9`, `GPIO20`, and `GPIO21`.
-- [ ] Document the USB-only bench-test order with AC terminals disconnected and state that dimming is unsupported.
-- [ ] Document optional `100 kOhm / 2 W` bleeder or `0.1 uF / 275 V AC` X2 capacitor mitigation for LED ghosting, subject to qualified review.
-- [ ] Require qualified personnel for AC wiring and compliance validation.
+- [x] Add or update `docs/architecture-wiring.excalidraw` with the ESP32-C3 Super Mini, `GPIO4`, `1 kOhm` NPN base resistor, `10 kOhm` pull-down, NPN, SSR-40 DA, `5 V`, ground, and `GPIO8` status LED.
+- [x] Document native USB-CDC, 115200-baud NDJSON, supported commands, response fields, and reconnect behavior.
+- [x] Mark restricted SSR pins `GPIO2`, `GPIO8`, `GPIO9`, `GPIO20`, and `GPIO21`.
+- [x] Document the USB-only bench-test order with AC terminals disconnected and state that dimming is unsupported.
+- [x] Document optional `100 kOhm / 2 W` bleeder or `0.1 uF / 275 V AC` X2 capacitor mitigation for LED ghosting, subject to qualified review.
+- [x] Require qualified personnel for AC wiring and compliance validation.
 
 ## Verification
 
 - [ ] Run `pio run -d firmware/esp32` and retain real build output.
 - [ ] Run `cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml` and retain real output.
 - [ ] Run `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml` and retain real output.
-- [ ] Run the configured frontend typecheck and `pnpm --dir apps/desktop build`; retain real output.
+- [x] Run the configured frontend typecheck and `pnpm --dir apps/desktop build`; retain real output.
 - [ ] Review all OpenSpec artifacts for consistency with 1B-6A decisions and prohibited v1 scope.
 - [ ] Verify second launch focuses the existing window rather than opening a second instance.
 - [ ] Verify manual disconnect releases `/dev/ttyACM0` for `pio run -t upload` and serial monitor access.
