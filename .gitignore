@@ -1,0 +1,35 @@
+# Secrets & local config
+.env
+.env.*
+!.env.example
+secrets.h
+include/secrets.h
+*.pem
+*.key
+
+# Node / Frontend
+node_modules/
+dist/
+.pnpm-store/
+
+# Rust / Tauri
+target/
+apps/desktop/src-tauri/target/
+
+# PlatformIO / ESP32
+.pio/
+firmware/esp32/.pio/
+
+# Local SQLite databases
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+
+# OpenCode caches & test artifacts
+.opencode/cache/
+.gitnexus/
+playwright-report/
+test-results/
+*.log
