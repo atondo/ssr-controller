@@ -33,3 +33,7 @@ firmware/esp32/.pio/
 playwright-report/
 test-results/
 *.log
+
+# TypeScript incremental build info
+*.tsbuildinfo
+apps/desktop/tsconfig.app.tsbuildinfo
