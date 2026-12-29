@@ -45,6 +45,14 @@ Run firmware upload only after manually disconnecting from the desktop controlle
 pio run -d firmware/esp32 -t upload
 ```
 
+## Optional hardware E2E test
+
+The hardware E2E test is marked `#[ignore]` and requires explicit opt-in. Keep every AC load terminal and mains conductor disconnected, and do not energize AC mains while running it.
+
+```sh
+SSR_TEST_PORT=/dev/ttyACM0 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --test hardware_e2e -- --ignored --nocapture
+```
+
 ## BENCH TEST WITHOUT AC
 
 Keep every AC load terminal and every mains conductor disconnected during bench testing. Do not energize AC mains for the initial checks.
