@@ -20,7 +20,7 @@ constexpr size_t MAX_MESH_SIZE = 250;
 constexpr uint8_t MAX_TTL = 5;
 constexpr uint8_t TAG_LENGTH = 8;
 constexpr size_t KEY_LENGTH = 32;
-constexpr size_t LRU_SIZE = 256;
+constexpr size_t LRU_SIZE = 64;
 constexpr size_t NODE_CAPACITY = 60;
 constexpr size_t MAX_PENDING = 4;
 constexpr size_t FORWARD_QUEUE_SIZE = 16;
@@ -31,6 +31,8 @@ constexpr uint32_t MAX_WATCHDOG_MS = 60000;
 constexpr uint32_t DEFAULT_STATUS_INTERVAL_MS = 5000;
 constexpr uint32_t MIN_STATUS_INTERVAL_MS = 2000;
 constexpr uint32_t MAX_STATUS_INTERVAL_MS = 60000;
+constexpr uint32_t BEACON_JITTER_MAX_MS = 1500;
+constexpr uint32_t OFFLINE_TIMEOUT_MS = 20000;
 constexpr uint32_t RETRY_BASE_MS = 300;
 constexpr uint8_t MAX_RETRIES = 3;
 constexpr char PREFS_NAMESPACE[] = "ssrmesh";
@@ -265,14 +267,20 @@ bool saveStatusInterval(const uint32_t ms) {
 }
 
 uint32_t offlineTimeoutMs() {
-  const uint64_t dynamic = static_cast<uint64_t>(statusIntervalMs) * 3 + 2000;
-  return static_cast<uint32_t>(max<uint64_t>(15000, dynamic));
+  const uint64_t configured = static_cast<uint64_t>(statusIntervalMs) * 4;
+  return static_cast<uint32_t>(max<uint64_t>(OFFLINE_TIMEOUT_MS, configured));
+}
+
+const char* meshMessageType(const JsonDocument& envelope) {
+  const char* type = envelope["type"] | "";
+  if (type[0] != '\0') return type;
+  return envelope["msg_type"] | "";
 }
 
 bool calculateTag(const JsonDocument& envelope, uint8_t tag[TAG_LENGTH]) {
   JsonDocument canonical;
   canonical["version"] = envelope["version"];
-  canonical["type"] = envelope["type"];
+  canonical["type"] = meshMessageType(envelope);
   canonical["src_id"] = envelope["src_id"];
   canonical["dst_id"] = envelope["dst_id"];
   canonical["boot_id"] = envelope["boot_id"];
@@ -310,10 +318,15 @@ bool encodeTag(const uint8_t tag[TAG_LENGTH], char text[TAG_LENGTH * 2 + 1]) {
 bool verifyEnvelope(const JsonDocument& envelope) {
   if (!provisioned || !envelope.is<JsonObjectConst>()) return false;
   const JsonObjectConst object = envelope.as<JsonObjectConst>();
-  if (!hasExactFields(object, {"version", "type", "src_id", "dst_id", "boot_id", "msg_id", "ttl", "hops",
-                              "payload", "tag"})) return false;
+  const bool hasType = object["type"].is<const char*>();
+  const bool hasMsgType = object["msg_type"].is<const char*>();
+  if (hasType == hasMsgType) return false;
+  if (object.size() != 10 || object["version"].isNull() || object["src_id"].isNull() ||
+      object["dst_id"].isNull() || object["boot_id"].isNull() || object["msg_id"].isNull() ||
+      object["ttl"].isNull() || object["hops"].isNull() || object["payload"].isNull() ||
+      object["tag"].isNull()) return false;
   if (!envelope["version"].is<uint8_t>() || envelope["version"].as<uint8_t>() != 1) return false;
-  const char* type = envelope["type"] | "";
+  const char* type = meshMessageType(envelope);
   if (strcmp(type, "BEACON") != 0 && strcmp(type, "CMD") != 0 && strcmp(type, "ACK") != 0) return false;
   if (!envelope["src_id"].is<uint32_t>() || envelope["src_id"].as<uint32_t>() == 0 ||
       !envelope["dst_id"].is<uint32_t>() || envelope["dst_id"].as<uint32_t>() == 0 ||
@@ -530,15 +543,9 @@ void sendAck(const JsonDocument& command, const bool ok, const char* error) {
 void handleAuthenticatedEnvelope(const ReceivedFrame& frame) {
   JsonDocument envelope;
   if (deserializeJson(envelope, frame.data, frame.length) || !verifyEnvelope(envelope)) return;
-  const char* type = envelope["type"].as<const char*>();
+  const char* type = meshMessageType(envelope);
   const uint32_t destination = envelope["dst_id"].as<uint32_t>();
-  const bool duplicate = isDuplicateOrRemember(envelope);
-  if (duplicate) {
-    if (strcmp(type, "CMD") == 0 && destination == deviceId && role == Role::NODE) {
-      sendAck(envelope, true, nullptr);
-    }
-    return;
-  }
+  if (isDuplicateOrRemember(envelope)) return;
   observeNeighbor(envelope, frame.rssi);
   const JsonObjectConst payload = envelope["payload"].as<JsonObjectConst>();
   if ((strcmp(type, "BEACON") == 0 && !validBeaconPayload(payload)) ||
@@ -600,21 +607,26 @@ void onReceive(const esp_now_recv_info_t* info, const uint8_t* data, int length)
 bool startRadio() {
   if (!provisioned) return false;
   WiFi.mode(WIFI_STA);
-  const esp_err_t powerSaveResult = esp_wifi_set_ps(WIFI_PS_NONE);
+  if (esp_wifi_set_ps(WIFI_PS_NONE) != ESP_OK) return false;
   // Mains-powered nodes avoid modem sleep and RX jitter in ESP-NOW.
-  if (powerSaveResult != ESP_OK) {
-    Serial.println("{\"ok\":false,\"error\":\"Wi-Fi power-save configuration failed\"}");
-  }
   WiFi.setChannel(channel);
-  if (esp_now_init() != ESP_OK) return false;
-  if (esp_now_register_recv_cb(onReceive) != ESP_OK) return false;
-  esp_now_peer_info_t peer = {};
-  memcpy(peer.peer_addr, broadcastMac, 6);
-  peer.channel = channel;
-  peer.ifidx = WIFI_IF_STA;
-  peer.encrypt = false;
-  if (esp_now_is_peer_exist(broadcastMac)) return true;
-  return esp_now_add_peer(&peer) == ESP_OK;
+  constexpr uint8_t attempts = 3;
+  for (uint8_t attempt = 0; attempt < attempts; ++attempt) {
+    esp_now_deinit();
+    if (esp_now_init() == ESP_OK && esp_now_register_recv_cb(onReceive) == ESP_OK) {
+      esp_now_peer_info_t peer = {};
+      memcpy(peer.peer_addr, broadcastMac, 6);
+      peer.channel = channel;
+      peer.ifidx = WIFI_IF_STA;
+      peer.encrypt = false;
+      if (esp_now_is_peer_exist(broadcastMac) || esp_now_add_peer(&peer) == ESP_OK) return true;
+    }
+    if (attempt + 1 < attempts) {
+      delay(static_cast<uint32_t>(10UL << attempt));
+      esp_task_wdt_reset();
+    }
+  }
+  return false;
 }
 
 bool sendBeacon() {
@@ -972,8 +984,7 @@ void processMeshTimers() {
   const uint32_t now = millis();
   if (role == Role::NODE && deadlineReached(now, nextBeaconAt)) {
     sendBeacon();
-    const uint32_t spread = statusIntervalMs / 5;
-    nextBeaconAt = now + jitter(statusIntervalMs - spread, statusIntervalMs + spread);
+    nextBeaconAt = now + statusIntervalMs + jitter(0, BEACON_JITTER_MAX_MS);
   }
   if (role == Role::MASTER) {
     for (Neighbor& neighbor : neighbors) {

@@ -42,6 +42,8 @@ The protocol SHALL use only `BEACON`, `CMD`, and `ACK` as `msg_type` values.
 
 Every envelope SHALL contain `version`, `type`, `msg_id`, `src_id`, `dst_id`, `boot_id`, `ttl`, `payload`, and the authentication tag. The signed immutable fields SHALL be `version/type/src_id/dst_id/boot_id/msg_id/payload`; `ttl` and `hops` SHALL be explicitly excluded.
 
+For decode compatibility, firmware accepts exactly one of `type` or `msg_type` as the message-type field and canonicalizes either input to `type` for authentication. Firmware and current serializers continue emitting `type` to preserve compatibility with deployed nodes and the Rust serial parser. The `MASTER` `SET_INTERVAL` control remains valid for `2000..60000` ms for current UI compatibility; the default is `5000` ms, offline detection uses at least `20000` ms or four configured intervals, whichever is larger, and `0..1500` ms beacon jitter is applied.
+
 #### Scenario: Required field is absent
 
 - **GIVEN** an otherwise parseable envelope omits one required field
