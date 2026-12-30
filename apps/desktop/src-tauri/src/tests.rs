@@ -710,6 +710,41 @@ fn event_rows_preserve_only_context_for_each_command() {
 }
 
 #[test]
+fn prune_events_keeps_latest_rows_by_id() {
+    let storage = Storage::open_in_memory().unwrap();
+    for index in 1..=5 {
+        storage
+            .insert_event(
+                "test",
+                &format!("EVENT_{index}"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+    }
+
+    assert_eq!(storage.prune_events(3).unwrap(), 2);
+
+    let events = storage.list_events(10).unwrap();
+    assert_eq!(events.len(), 3);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.action.as_str())
+            .collect::<Vec<_>>(),
+        vec!["EVENT_5", "EVENT_4", "EVENT_3"]
+    );
+    assert_eq!(
+        events.iter().map(|event| event.id).collect::<Vec<_>>(),
+        vec![5, 4, 3]
+    );
+}
+
+#[test]
 fn pending_and_ack_are_correlated_without_terminating_on_pending() {
     let pending = parse_response(r#"{"ok":true,"action":"PENDING","msg_id":41,"ssr":0,"pulse_active":false,"watchdog_ms":0,"uptime_ms":1,"fault":""}"#).unwrap();
     assert!(pending.is_pending());

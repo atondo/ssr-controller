@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { memo, useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
 import { AlertTriangle, Cable, CirclePower, Clock3, Database, KeyRound, Radio, RefreshCw, TimerReset, Unplug, Wifi } from 'lucide-react'
 import { controllerApi, errorMessage, type ConnectionState, type ControllerEvent, type ControllerRole, type ControllerStatus, type PortCandidate, type Room } from './api'
 import { Badge } from './components/ui/badge'
@@ -17,6 +17,7 @@ const WATCHDOGS = [
 ]
 
 const initialConnection: ConnectionState = { phase: 'manually_disconnected', port: null, error: null }
+const eventTimeFormatter = new Intl.DateTimeFormat()
 
 function phaseLabel(phase: ConnectionState['phase']) {
   return phase.replace('_', ' ')
@@ -110,14 +111,14 @@ export default function App() {
   const pulseActive = status?.pulse_active ?? false
   const controlsDisabled = !connected || busy !== null
 
-  const refreshEvents = async () => {
+  const refreshEvents = useCallback(async () => {
     setEvents(await controllerApi.listEvents(50))
-  }
+  }, [])
 
-  const refreshRooms = async () => {
+  const refreshRooms = useCallback(async () => {
     const next = await controllerApi.listRooms()
     setRooms(next)
-  }
+  }, [])
 
   const loadPorts = async () => {
     try {
@@ -204,7 +205,7 @@ export default function App() {
     }
   }, [])
 
-  const run = async (name: string, action: () => Promise<unknown>, refresh = true) => {
+  const run = useCallback(async (name: string, action: () => Promise<unknown>, refresh = true) => {
     try {
       setBusy(name)
       setError(null)
@@ -215,7 +216,7 @@ export default function App() {
     } finally {
       setBusy(null)
     }
-  }
+  }, [refreshEvents])
 
   const connect = () => run('connect', async () => {
     const next = await controllerApi.connect(selectedPort === 'auto' ? null : selectedPort)
@@ -266,7 +267,7 @@ export default function App() {
     }, false)
   }
 
-  const roomAction = (target: number, action: string, command: () => Promise<unknown>) => {
+  const roomAction = useCallback((target: number, action: string, command: () => Promise<unknown>) => {
     setPendingTargets((current) => ({ ...current, [target]: action }))
     void run(`${action}-${target}`, async () => {
       try {
@@ -280,16 +281,16 @@ export default function App() {
         throw caught
       }
     }, true)
-  }
+  }, [run])
 
-  const saveRoomName = (room: Room) => {
+  const saveRoomName = useCallback((room: Room) => {
     const deviceName = (roomDrafts[room.device_id] ?? roomName(room)).trim()
     if (!deviceName) return setError('Room name cannot be empty.')
     void run(`rename-${room.device_id}`, async () => {
       await controllerApi.renameRoom(Number(room.device_id), deviceName)
       await refreshRooms()
     })
-  }
+  }, [refreshRooms, roomDrafts, run])
 
   const connectionVariant = connected ? 'success' : connection.phase === 'backoff' || connection.error ? 'warning' : 'default'
   const outputVariant = status?.ssr === 1 ? 'success' : 'default'
@@ -306,12 +307,15 @@ export default function App() {
       return matchesSearch && matchesFilter
     })
   }, [roomFilter, roomSearch, rooms])
-  const changeRoomDraft = (deviceId: string, value: string) => setRoomDrafts((current) => ({ ...current, [deviceId]: value }))
-  const changeRoomPulse = (deviceId: string, value: string) => setRoomPulseMs((current) => ({ ...current, [deviceId]: value }))
-  const changeRoomWatchdog = (target: number, deviceId: string, value: string) => {
+  const changeRoomDraft = useCallback((deviceId: string, value: string) => setRoomDrafts((current) => ({ ...current, [deviceId]: value })), [])
+  const changeRoomPulse = useCallback((deviceId: string, value: string) => setRoomPulseMs((current) => ({ ...current, [deviceId]: value })), [])
+  const changeRoomWatchdog = useCallback((target: number, deviceId: string, value: string) => {
     setRoomWatchdogs((current) => ({ ...current, [deviceId]: value }))
     roomAction(target, 'Pending', () => controllerApi.setTargetWatchdog(target, Number(value)))
-  }
+  }, [roomAction])
+  const requestRoomStatus = useCallback((id: number) => {
+    void run(`status-${id}`, () => controllerApi.getTargetStatus(id))
+  }, [run])
 
   return (
     <main className="min-h-screen bg-slate-950 text-slate-100">
@@ -446,7 +450,7 @@ export default function App() {
               onWatchdogChange={changeRoomWatchdog}
               onSaveName={saveRoomName}
               onAction={roomAction}
-              onStatus={(id) => void run(`status-${id}`, () => controllerApi.getTargetStatus(id))}
+              onStatus={requestRoomStatus}
             />
           })}</div>
         </section>}
@@ -460,7 +464,7 @@ export default function App() {
             <Table>
               <TableHeader><TableRow><TableHead>Time</TableHead><TableHead>Source</TableHead><TableHead>Room / device</TableHead><TableHead>Action</TableHead><TableHead>Detail</TableHead></TableRow></TableHeader>
               <TableBody>
-                {events.length ? events.map((event) => <TableRow key={event.id}><TableCell className="whitespace-nowrap font-mono text-xs">{new Date(event.ts_utc).toLocaleString()}</TableCell><TableCell>{event.source}</TableCell><TableCell>{event.device_id ? (roomsById.get(event.device_id)?.device_name || `Hab ${event.device_id}`) : 'Local'}</TableCell><TableCell><Badge>{event.action}</Badge></TableCell><TableCell className="max-w-sm truncate" title={event.raw_json && !event.raw_json.includes('network_key') ? event.raw_json : undefined}>{eventDetail(event)}</TableCell></TableRow>) : <TableRow><TableCell colSpan={5} className="py-8 text-center text-slate-500">No local events yet.</TableCell></TableRow>}
+                {events.length ? events.map((event) => <TableRow key={event.id}><TableCell className="whitespace-nowrap font-mono text-xs">{eventTimeFormatter.format(new Date(event.ts_utc))}</TableCell><TableCell>{event.source}</TableCell><TableCell>{event.device_id ? (roomsById.get(event.device_id)?.device_name || `Hab ${event.device_id}`) : 'Local'}</TableCell><TableCell><Badge>{event.action}</Badge></TableCell><TableCell className="max-w-sm truncate" title={event.raw_json && !event.raw_json.includes('network_key') ? event.raw_json : undefined}>{eventDetail(event)}</TableCell></TableRow>) : <TableRow><TableCell colSpan={5} className="py-8 text-center text-slate-500">No local events yet.</TableCell></TableRow>}
               </TableBody>
             </Table>
           </div>

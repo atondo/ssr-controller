@@ -4,6 +4,8 @@ use serde::Serialize;
 use std::path::Path;
 use std::sync::Mutex;
 
+const MAX_STORED_EVENTS: i64 = 10_000;
+
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
     #[error("SQLite error: {0}")]
@@ -63,12 +65,14 @@ impl Storage {
         connection.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
-             PRAGMA busy_timeout=5000;",
+             PRAGMA busy_timeout=5000;
+             PRAGMA journal_size_limit=67108864;",
         )?;
         let storage = Self {
             connection: Mutex::new(connection),
         };
         storage.initialize()?;
+        storage.prune_events(MAX_STORED_EVENTS)?;
         Ok(storage)
     }
 
@@ -182,6 +186,20 @@ impl Storage {
             params![Utc::now().to_rfc3339(), source, action, state, pulse_ms, watchdog_ms, fault, raw_json, device_id],
         )?;
         Ok(())
+    }
+
+    pub fn prune_events(&self, keep: i64) -> Result<usize, StorageError> {
+        let keep = keep.max(0);
+        Ok(self
+            .connection
+            .lock()
+            .map_err(|_| StorageError::Lock)?
+            .execute(
+                "DELETE FROM events WHERE id <= (
+                     SELECT id FROM events ORDER BY id DESC LIMIT 1 OFFSET ?1
+                 )",
+                [keep],
+            )?)
     }
 
     pub fn list_events(&self, limit: u32) -> Result<Vec<Event>, StorageError> {

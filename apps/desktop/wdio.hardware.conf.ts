@@ -1,10 +1,11 @@
 import net from 'node:net'
 import path from 'node:path'
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { closeSync, openSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 const configDirectory = fileURLToPath(new URL('.', import.meta.url))
-let driverProcess: ChildProcessWithoutNullStreams | undefined
+let driverProcess: ChildProcess | undefined
 
 async function canConnect(port: number) {
   return new Promise<boolean>((resolve) => {
@@ -56,7 +57,12 @@ export const config = {
   reporters: ['spec'],
   mochaOpts: { ui: 'bdd', timeout: 60_000 },
   async onPrepare() {
-    driverProcess = spawn('tauri-driver', ['--port', '4444'], { stdio: ['ignore', 'pipe', 'pipe'] })
+    const logFd = openSync('/tmp/ssr-controller-tauri-driver.log', 'a')
+    try {
+      driverProcess = spawn('tauri-driver', ['--port', '4444'], { stdio: ['ignore', logFd, logFd] })
+    } finally {
+      closeSync(logFd)
+    }
     driverProcess.once('error', (error) => {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         driverProcess = undefined
