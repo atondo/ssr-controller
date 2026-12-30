@@ -130,16 +130,21 @@ void setSsrState(const bool state) {
 }
 
 void sendJsonResponse(const bool ok, const char* error = nullptr, const char* action = nullptr,
-                      const uint32_t correlation = 0) {
+                      const uint32_t correlation = 0, const JsonObjectConst remoteStatus = JsonObjectConst()) {
   JsonDocument response;
   response["ok"] = ok;
-  response["ssr"] = ssrState ? 1 : 0;
-  response["pulse_active"] = pulseActive;
-  response["watchdog_ms"] = watchdogMs;
+  response["ssr"] = remoteStatus.isNull() ? (ssrState ? 1 : 0) : remoteStatus["ssr"];
+  response["pulse_active"] = remoteStatus.isNull() ? pulseActive : remoteStatus["pulse_active"];
+  response["watchdog_ms"] = remoteStatus.isNull() ? watchdogMs : remoteStatus["watchdog_ms"];
   response["uptime_ms"] = millis();
-  response["fault"] = fault;
+  response["fault"] = remoteStatus.isNull() ? fault : remoteStatus["fault"];
   response["role"] = role == Role::MASTER ? "MASTER" : (role == Role::NODE ? "NODE" : "LOCAL");
   response["device_id"] = deviceId;
+  if (!remoteStatus.isNull()) {
+    response["target"] = remoteStatus["target"];
+    response["rssi"] = remoteStatus["rssi"];
+    response["hops"] = remoteStatus["hops"];
+  }
   if (action != nullptr) response["action"] = action;
   if (correlation != 0) response["msg_id"] = correlation;
   if (error != nullptr) response["error"] = error;
@@ -365,6 +370,7 @@ Neighbor* findNeighbor(const uint32_t id) {
 
 void observeNeighbor(const JsonDocument& envelope, const int8_t rssi) {
   const uint32_t id = envelope["src_id"].as<uint32_t>();
+  if (id == 0 || id == deviceId) return;
   Neighbor* neighbor = findNeighbor(id);
   if (neighbor == nullptr) {
     for (Neighbor& candidate : neighbors) {
@@ -397,10 +403,12 @@ bool validBeaconPayload(const JsonObjectConst payload) {
 bool validAckPayload(const JsonObjectConst payload) {
   if (!payload["accepted"].is<bool>() || !payload["ref_msg_id"].is<uint32_t>() ||
       payload["ref_msg_id"].as<uint32_t>() == 0 || !payload["ssr"].is<uint8_t>() ||
-      payload["ssr"].as<uint8_t>() > 1 || !payload["fault"].is<const char*>()) return false;
+      payload["ssr"].as<uint8_t>() > 1 || !payload["pulse_active"].is<bool>() ||
+      !payload["watchdog_ms"].is<uint32_t>() || !payload["fault"].is<const char*>()) return false;
   return payload["accepted"].as<bool>()
-             ? hasExactFields(payload, {"accepted", "ref_msg_id", "ssr", "fault"})
-             : hasExactFields(payload, {"accepted", "ref_msg_id", "ssr", "fault", "error"}) &&
+             ? hasExactFields(payload, {"accepted", "ref_msg_id", "ssr", "pulse_active", "watchdog_ms", "fault"})
+             : hasExactFields(payload, {"accepted", "ref_msg_id", "ssr", "pulse_active", "watchdog_ms", "fault",
+                                       "error"}) &&
                    payload["error"].is<const char*>();
 }
 
@@ -459,6 +467,8 @@ void sendAck(const JsonDocument& command, const bool ok, const char* error) {
   payload["accepted"] = ok;
   payload["ref_msg_id"] = command["msg_id"];
   payload["ssr"] = ssrState ? 1 : 0;
+  payload["pulse_active"] = pulseActive;
+  payload["watchdog_ms"] = watchdogMs;
   payload["fault"] = fault;
   if (!ok && error != nullptr) payload["error"] = error;
   JsonDocument ack;
@@ -467,14 +477,20 @@ void sendAck(const JsonDocument& command, const bool ok, const char* error) {
 
 void handleAuthenticatedEnvelope(const ReceivedFrame& frame) {
   JsonDocument envelope;
-  if (deserializeJson(envelope, frame.data, frame.length) || !verifyEnvelope(envelope) ||
-      isDuplicateOrRemember(envelope)) return;
-  observeNeighbor(envelope, frame.rssi);
+  if (deserializeJson(envelope, frame.data, frame.length) || !verifyEnvelope(envelope)) return;
   const char* type = envelope["type"].as<const char*>();
+  const uint32_t destination = envelope["dst_id"].as<uint32_t>();
+  const bool duplicate = isDuplicateOrRemember(envelope);
+  if (duplicate) {
+    if (strcmp(type, "CMD") == 0 && destination == deviceId && role == Role::NODE) {
+      sendAck(envelope, true, nullptr);
+    }
+    return;
+  }
+  observeNeighbor(envelope, frame.rssi);
   const JsonObjectConst payload = envelope["payload"].as<JsonObjectConst>();
   if ((strcmp(type, "BEACON") == 0 && !validBeaconPayload(payload)) ||
       (strcmp(type, "ACK") == 0 && !validAckPayload(payload))) return;
-  const uint32_t destination = envelope["dst_id"].as<uint32_t>();
   if (strcmp(type, "CMD") == 0 && destination == deviceId && role == Role::NODE) {
     const char* error = nullptr;
     const bool accepted = applyNodeOperation(envelope["payload"].as<JsonObjectConst>(), error);
@@ -486,8 +502,16 @@ void handleAuthenticatedEnvelope(const ReceivedFrame& frame) {
     if (pending.used && ref == pending.msgId) {
       pending.used = false;
       const bool accepted = envelope["payload"]["accepted"] | false;
+      JsonDocument remoteStatus;
+      remoteStatus["target"] = envelope["src_id"];
+      remoteStatus["ssr"] = envelope["payload"]["ssr"];
+      remoteStatus["pulse_active"] = envelope["payload"]["pulse_active"];
+      remoteStatus["watchdog_ms"] = envelope["payload"]["watchdog_ms"];
+      remoteStatus["fault"] = envelope["payload"]["fault"];
+      remoteStatus["rssi"] = frame.rssi;
+      remoteStatus["hops"] = envelope["hops"];
       sendJsonResponse(accepted, accepted ? nullptr : (envelope["payload"]["error"] | "ACK rejected"),
-                       "ACK", pending.msgId);
+                       "ACK", pending.msgId, remoteStatus.as<JsonObjectConst>());
     }
     return;
   }
