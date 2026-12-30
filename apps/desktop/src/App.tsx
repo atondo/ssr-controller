@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { memo, useEffect, useMemo, useState, type FormEvent } from 'react'
 import { AlertTriangle, Cable, CirclePower, Clock3, Database, KeyRound, Radio, RefreshCw, TimerReset, Unplug, Wifi } from 'lucide-react'
 import { controllerApi, errorMessage, type ConnectionState, type ControllerEvent, type ControllerRole, type ControllerStatus, type PortCandidate, type Room } from './api'
 import { Badge } from './components/ui/badge'
@@ -47,6 +47,43 @@ function randomNetworkKey() {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
+type RoomCardProps = {
+  room: Room
+  connected: boolean
+  controlsDisabled: boolean
+  pending?: string
+  roomDraft?: string
+  roomPulse: string
+  roomWatchdog: string
+  onDraftChange: (deviceId: string, value: string) => void
+  onPulseChange: (deviceId: string, value: string) => void
+  onWatchdogChange: (target: number, deviceId: string, value: string) => void
+  onSaveName: (room: Room) => void
+  onAction: (target: number, action: string, command: () => Promise<unknown>) => void
+  onStatus: (target: number) => void
+}
+
+const RoomCard = memo(function RoomCard({ room, connected, controlsDisabled, pending, roomDraft, roomPulse, roomWatchdog, onDraftChange, onPulseChange, onWatchdogChange, onSaveName, onAction, onStatus }: RoomCardProps) {
+  const target = Number(room.device_id)
+  const roomDisabled = !connected || !room.online || pending != null
+  const current = room.reported_ssr ?? room.desired_ssr
+  const syncing = room.reported_ssr != null && room.desired_ssr !== room.reported_ssr
+
+  return <Card>
+    <CardHeader><CardTitle className="flex items-center justify-between gap-2"><span>{roomName(room)}</span><span className="flex gap-2">{syncing && <Badge variant="warning">Sincronizando...</Badge>}<Badge variant={room.online ? 'success' : 'default'}>{room.online ? 'Online' : 'Offline'}</Badge></span></CardTitle><CardDescription>Device {room.device_id}</CardDescription></CardHeader>
+    <CardContent className="space-y-4">
+      <form className="flex gap-2" onSubmit={(event) => { event.preventDefault(); onSaveName(room) }}><input aria-label={`Room name for ${room.device_id}`} value={roomDraft ?? roomName(room)} onChange={(event) => onDraftChange(room.device_id, event.target.value)} className="h-10 min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-3 text-sm" /><Button type="submit" variant="outline" disabled={controlsDisabled}>Save</Button></form>
+      <div className="flex items-center justify-between"><div><p className="font-medium">Power</p><p className="text-xs text-slate-400">Current state: {current === 1 ? 'ON' : 'OFF'}</p></div><Switch aria-label={`Toggle room ${roomName(room)}`} data-connected={String(connected)} data-online={String(Boolean(room.online))} data-pending={String(pending != null)} checked={current === 1} disabled={roomDisabled} onCheckedChange={(checked) => onAction(target, 'Pending', () => controllerApi.setTargetState(target, checked))} /></div>
+      <div className="flex items-center gap-2 text-xs text-slate-400"><Wifi className="size-4" /><span>{room.rssi != null ? `${room.rssi} dBm` : '— dBm'} · {signalLabel(room.rssi)} · {room.hops ?? 0} hops</span></div>
+      {pending && <p className="rounded bg-amber-500/10 p-2 text-xs text-amber-300">Pending — awaiting mesh response or timeout.</p>}
+      <Select value={roomWatchdog} onValueChange={(value) => onWatchdogChange(target, room.device_id, value)} disabled={roomDisabled}><SelectTrigger aria-label={`Watchdog for room ${roomName(room)}`}><SelectValue /></SelectTrigger><SelectContent>{WATCHDOGS.map((option) => <SelectItem key={option.value} value={String(option.value)}>{option.label} watchdog</SelectItem>)}</SelectContent></Select>
+      <div className="flex gap-2"><input aria-label={`Pulse for room ${roomName(room)}`} type="number" min={1} max={600000} value={roomPulse} onChange={(event) => onPulseChange(room.device_id, event.target.value)} className="h-10 min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-3 text-sm" disabled={roomDisabled} /><Button variant="outline" disabled={roomDisabled || !Number.isInteger(Number(roomPulse)) || Number(roomPulse) < 1 || Number(roomPulse) > 600000} onClick={() => onAction(target, 'Pending', () => controllerApi.startTargetPulse(target, Number(roomPulse)))}>Pulse</Button></div>
+      <Button className="w-full" variant="ghost" disabled={!room.online || controlsDisabled} onClick={() => onStatus(target)}>Request status</Button>
+      {room.last_seen_utc && <p className="text-xs text-slate-500">Last seen {new Date(room.last_seen_utc).toLocaleString()}</p>}
+    </CardContent>
+  </Card>
+})
+
 export default function App() {
   const [ports, setPorts] = useState<PortCandidate[]>([])
   const [selectedPort, setSelectedPort] = useState('auto')
@@ -55,17 +92,19 @@ export default function App() {
   const [events, setEvents] = useState<ControllerEvent[]>([])
   const [rooms, setRooms] = useState<Room[]>([])
   const [watchdog, setWatchdog] = useState('0')
+  const [statusInterval, setStatusInterval] = useState('5000')
   const [pulseMs, setPulseMs] = useState('1000')
   const [roomPulseMs, setRoomPulseMs] = useState<Record<string, string>>({})
   const [roomWatchdogs, setRoomWatchdogs] = useState<Record<string, string>>({})
   const [roomDrafts, setRoomDrafts] = useState<Record<string, string>>({})
+  const [roomSearch, setRoomSearch] = useState('')
+  const [roomFilter, setRoomFilter] = useState<'all' | 'online' | 'offline' | 'syncing'>('all')
   const [pendingTargets, setPendingTargets] = useState<Record<number, string>>({})
   const [role, setRole] = useState<ControllerRole | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [provisionRole, setProvisionRole] = useState<ControllerRole>('MASTER')
   const [provision, setProvision] = useState({ deviceId: '1', motelId: '1', channel: '1', networkKey: '' })
-
   const connected = connection.phase === 'connected'
   const master = role === 'MASTER'
   const pulseActive = status?.pulse_active ?? false
@@ -95,12 +134,12 @@ export default function App() {
   }
 
   useEffect(() => {
-    let active = true
+    let cancelled = false
     let unsubscribe: (() => void) | undefined
 
     controllerApi.subscribe({
       status: (next) => {
-        if (!active) return
+        if (cancelled) return
         setStatus(next)
         if (next.role === 'MASTER' || next.role === 'NODE') setRole(next.role)
         if (next.watchdog_ms != null) setWatchdog(String(next.watchdog_ms))
@@ -119,7 +158,7 @@ export default function App() {
         void refreshEvents().catch((caught) => setError(errorMessage(caught)))
       },
       connection: (next) => {
-        if (!active) return
+        if (cancelled) return
         setConnection(next)
         if (next.phase !== 'connected') {
           setStatus(null)
@@ -128,40 +167,42 @@ export default function App() {
           setPendingTargets({})
         } else {
           void controllerApi.getStatus().then((current) => {
-            if (!active) return
+            if (cancelled) return
             setStatus(current)
             if (current.role === 'MASTER' || current.role === 'NODE') setRole(current.role)
           }).catch(() => undefined)
         }
         void refreshEvents().catch((caught) => setError(errorMessage(caught)))
       },
-      fault: (fault) => active && setError(`Firmware fault: ${fault}`),
+      fault: (fault) => !cancelled && setError(`Firmware fault: ${fault}`),
+      rooms: (next) => !cancelled && setRooms(next),
+      nodesError: (message) => !cancelled && setError(message),
     }).then((stop) => {
-      if (active) unsubscribe = stop
+      if (!cancelled) unsubscribe = stop
       else stop()
-    }).catch((caught) => active && setError(errorMessage(caught)))
+    }).catch((caught) => {
+      if (cancelled) return
+      console.error('Controller subscription failed:', caught)
+      setError(errorMessage(caught))
+    })
 
-    void Promise.all([controllerApi.listPorts(), controllerApi.listEvents(50), controllerApi.listSettings(), controllerApi.listRooms()])
-      .then(([availablePorts, recentEvents, settings, savedRooms]) => {
-        if (!active) return
+    void Promise.all([controllerApi.listPorts(), controllerApi.listEvents(50), controllerApi.listSettings(), controllerApi.listRooms(), controllerApi.getStatusInterval()])
+      .then(([availablePorts, recentEvents, settings, savedRooms, savedInterval]) => {
+        if (cancelled) return
         setPorts(availablePorts)
         setEvents(recentEvents)
         setRooms(savedRooms)
+        setStatusInterval(String(savedInterval))
         const preference = settings.find(([key]) => key === 'watchdog_preference')?.[1]
         if (preference) setWatchdog(preference)
       })
-      .catch((caught) => active && setError(errorMessage(caught)))
+      .catch((caught) => !cancelled && setError(errorMessage(caught)))
 
     return () => {
-      active = false
+      cancelled = true
       unsubscribe?.()
     }
   }, [])
-
-  useEffect(() => {
-    if (!connected || !master) return
-    void refreshRooms().catch((caught) => setError(errorMessage(caught)))
-  }, [connected, master])
 
   const run = async (name: string, action: () => Promise<unknown>, refresh = true) => {
     try {
@@ -178,7 +219,7 @@ export default function App() {
 
   const connect = () => run('connect', async () => {
     const next = await controllerApi.connect(selectedPort === 'auto' ? null : selectedPort)
-    setConnection(next)
+    setConnection((current) => next.phase === 'connecting' && current.phase === 'connected' && (next.port == null || current.port === next.port) ? current : next)
   })
 
   const disconnect = () => run('disconnect', async () => {
@@ -191,6 +232,14 @@ export default function App() {
   const changeWatchdog = (value: string) => {
     setWatchdog(value)
     void run('watchdog', () => controllerApi.setWatchdog(Number(value)))
+  }
+
+  const changeStatusInterval = (value: string) => {
+    setStatusInterval(value)
+    void run('status-interval', async () => {
+      await controllerApi.setStatusInterval(Number(value))
+      setError(`Status interval set to ${Number(value) / 1000} seconds.`)
+    }, false)
   }
 
   const submitPulse = (event: FormEvent) => {
@@ -219,7 +268,18 @@ export default function App() {
 
   const roomAction = (target: number, action: string, command: () => Promise<unknown>) => {
     setPendingTargets((current) => ({ ...current, [target]: action }))
-    void run(`${action}-${target}`, command, true).finally(() => void controllerApi.getTargetStatus(target).catch(() => undefined))
+    void run(`${action}-${target}`, async () => {
+      try {
+        await command()
+      } catch (caught) {
+        setPendingTargets((current) => {
+          const copy = { ...current }
+          delete copy[target]
+          return copy
+        })
+        throw caught
+      }
+    }, true)
   }
 
   const saveRoomName = (room: Room) => {
@@ -233,6 +293,25 @@ export default function App() {
 
   const connectionVariant = connected ? 'success' : connection.phase === 'backoff' || connection.error ? 'warning' : 'default'
   const outputVariant = status?.ssr === 1 ? 'success' : 'default'
+  const roomsById = useMemo(() => new Map(rooms.map((room) => [room.device_id, room])), [rooms])
+  const filteredRooms = useMemo(() => {
+    const query = roomSearch.trim().toLocaleLowerCase()
+    return rooms.filter((room) => {
+      const matchesSearch = !query || room.device_name.toLocaleLowerCase().includes(query) || room.device_id.toLocaleLowerCase().includes(query)
+      const syncing = room.reported_ssr != null && room.desired_ssr !== room.reported_ssr
+      const matchesFilter = roomFilter === 'all'
+        || roomFilter === 'online' && room.online
+        || roomFilter === 'offline' && !room.online
+        || roomFilter === 'syncing' && syncing
+      return matchesSearch && matchesFilter
+    })
+  }, [roomFilter, roomSearch, rooms])
+  const changeRoomDraft = (deviceId: string, value: string) => setRoomDrafts((current) => ({ ...current, [deviceId]: value }))
+  const changeRoomPulse = (deviceId: string, value: string) => setRoomPulseMs((current) => ({ ...current, [deviceId]: value }))
+  const changeRoomWatchdog = (target: number, deviceId: string, value: string) => {
+    setRoomWatchdogs((current) => ({ ...current, [deviceId]: value }))
+    roomAction(target, 'Pending', () => controllerApi.setTargetWatchdog(target, Number(value)))
+  }
 
   return (
     <main className="min-h-screen bg-slate-950 text-slate-100">
@@ -299,7 +378,7 @@ export default function App() {
             </CardContent>
           </Card>
 
-          <Card>
+          {!master && <Card>
             <CardHeader><CardTitle className="flex items-center gap-2"><TimerReset className="size-4 text-amber-400" />Output control</CardTitle><CardDescription>USB-local controls preserve the v1 flow.</CardDescription></CardHeader>
             <CardContent className="space-y-5">
               <div className="flex items-center justify-between rounded-lg bg-slate-950 p-4">
@@ -329,31 +408,46 @@ export default function App() {
                 </Dialog>
               </form>
             </CardContent>
-          </Card>
+          </Card>}
         </div>
 
         {master && <section className="space-y-3" aria-label="Rooms">
-          <div className="flex items-center justify-between"><div><h2 className="text-xl font-semibold">Rooms</h2><p className="text-sm text-slate-400">MASTER mesh targets and last observations.</p></div><Button variant="outline" onClick={() => void run('refresh-nodes', async () => { await controllerApi.refreshNodes(); await refreshRooms() })} disabled={controlsDisabled}><RefreshCw className="size-4" />Resync nodes</Button></div>
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div><h2 className="text-xl font-semibold">Rooms</h2><p className="text-sm text-slate-400">MASTER mesh targets and last observations.</p></div>
+            <div className="flex items-end gap-2">
+              <label className="space-y-1 text-xs text-slate-400">Status interval
+                <Select value={statusInterval} onValueChange={changeStatusInterval} disabled={controlsDisabled}>
+                  <SelectTrigger aria-label="Status interval" className="min-w-36"><SelectValue /></SelectTrigger>
+                  <SelectContent>{[2, 5, 10, 30, 60].map((seconds) => <SelectItem key={seconds} value={String(seconds * 1000)}>{seconds} seconds</SelectItem>)}</SelectContent>
+                </Select>
+              </label>
+              <Button variant="outline" onClick={() => void run('refresh-nodes', async () => setRooms(await controllerApi.refreshNodes()))} disabled={controlsDisabled}><RefreshCw className="size-4" />Resync nodes</Button>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/50 p-2">
+            <input type="search" aria-label="Search rooms" placeholder="Buscar nombre o ID" value={roomSearch} onChange={(event) => setRoomSearch(event.target.value)} className="h-8 min-w-48 flex-1 rounded-md border border-slate-700 bg-slate-950 px-3 text-sm" />
+            {([['all', 'Todas'], ['online', 'Online'], ['offline', 'Offline'], ['syncing', 'Sincronizando']] as const).map(([value, label]) => <Button key={value} size="sm" variant={roomFilter === value ? 'default' : 'outline'} aria-pressed={roomFilter === value} onClick={() => setRoomFilter(value)}>{label}</Button>)}
+          </div>
           {rooms.length === 0 && <Card><CardContent className="py-8 text-center text-slate-500">No mesh rooms known. Run Resync nodes.</CardContent></Card>}
-          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">{rooms.map((room) => {
+          {rooms.length > 0 && filteredRooms.length === 0 && <Card><CardContent className="py-8 text-center text-slate-500">No rooms match this search or filter.</CardContent></Card>}
+          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">{filteredRooms.map((room) => {
             const target = Number(room.device_id)
-            const pending = pendingTargets[target]
-            const roomDisabled = !room.online || controlsDisabled || pending !== undefined
-            const current = room.last_known_state ?? room.desired_state
-            const roomPulse = roomPulseMs[room.device_id] ?? '1000'
-            return <Card key={room.device_id}>
-              <CardHeader><CardTitle className="flex items-center justify-between gap-2"><span>{roomName(room)}</span><Badge variant={room.online ? 'success' : 'default'}>{room.online ? 'Online' : 'Offline'}</Badge></CardTitle><CardDescription>Device {room.device_id}</CardDescription></CardHeader>
-              <CardContent className="space-y-4">
-                <form className="flex gap-2" onSubmit={(event) => { event.preventDefault(); saveRoomName(room) }}><input aria-label={`Room name for ${room.device_id}`} value={roomDrafts[room.device_id] ?? roomName(room)} onChange={(event) => setRoomDrafts({ ...roomDrafts, [room.device_id]: event.target.value })} className="h-10 min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-3 text-sm" /><Button type="submit" variant="outline" disabled={controlsDisabled}>Save</Button></form>
-                <div className="flex items-center justify-between"><div><p className="font-medium">Power</p><p className="text-xs text-slate-400">Current state: {current === 1 ? 'ON' : 'OFF'}</p></div><Switch aria-label={`Toggle room ${roomName(room)}`} checked={current === 1} disabled={roomDisabled} onCheckedChange={(checked) => roomAction(target, 'Pending', () => controllerApi.setTargetState(target, checked))} /></div>
-                <div className="flex items-center gap-2 text-xs text-slate-400"><Wifi className="size-4" /><span>{room.rssi != null ? `${room.rssi} dBm` : '— dBm'} · {signalLabel(room.rssi)} · {room.hops ?? 0} hops</span></div>
-                {pending && <p className="rounded bg-amber-500/10 p-2 text-xs text-amber-300">Pending — awaiting mesh response or timeout.</p>}
-                <Select value={roomWatchdogs[room.device_id] ?? '0'} onValueChange={(value) => { setRoomWatchdogs({ ...roomWatchdogs, [room.device_id]: value }); roomAction(target, 'Pending', () => controllerApi.setTargetWatchdog(target, Number(value))) }} disabled={roomDisabled}><SelectTrigger aria-label={`Watchdog for room ${roomName(room)}`}><SelectValue /></SelectTrigger><SelectContent>{WATCHDOGS.map((option) => <SelectItem key={option.value} value={String(option.value)}>{option.label} watchdog</SelectItem>)}</SelectContent></Select>
-                <div className="flex gap-2"><input aria-label={`Pulse for room ${roomName(room)}`} type="number" min={1} max={600000} value={roomPulse} onChange={(event) => setRoomPulseMs({ ...roomPulseMs, [room.device_id]: event.target.value })} className="h-10 min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-950 px-3 text-sm" disabled={roomDisabled} /><Button variant="outline" disabled={roomDisabled || !Number.isInteger(Number(roomPulse)) || Number(roomPulse) < 1 || Number(roomPulse) > 600000} onClick={() => roomAction(target, 'Pending', () => controllerApi.startTargetPulse(target, Number(roomPulse)))}>Pulse</Button></div>
-                <Button className="w-full" variant="ghost" disabled={!room.online || controlsDisabled} onClick={() => void run(`status-${target}`, () => controllerApi.getTargetStatus(target))}>Request status</Button>
-                {room.last_seen_utc && <p className="text-xs text-slate-500">Last seen {new Date(room.last_seen_utc).toLocaleString()}</p>}
-              </CardContent>
-            </Card>
+            return <RoomCard
+              key={room.device_id}
+              room={room}
+              connected={connected}
+              controlsDisabled={controlsDisabled}
+              pending={pendingTargets[target]}
+              roomDraft={roomDrafts[room.device_id]}
+              roomPulse={roomPulseMs[room.device_id] ?? '1000'}
+              roomWatchdog={roomWatchdogs[room.device_id] ?? '0'}
+              onDraftChange={changeRoomDraft}
+              onPulseChange={changeRoomPulse}
+              onWatchdogChange={changeRoomWatchdog}
+              onSaveName={saveRoomName}
+              onAction={roomAction}
+              onStatus={(id) => void run(`status-${id}`, () => controllerApi.getTargetStatus(id))}
+            />
           })}</div>
         </section>}
 
@@ -366,7 +460,7 @@ export default function App() {
             <Table>
               <TableHeader><TableRow><TableHead>Time</TableHead><TableHead>Source</TableHead><TableHead>Room / device</TableHead><TableHead>Action</TableHead><TableHead>Detail</TableHead></TableRow></TableHeader>
               <TableBody>
-                {events.length ? events.map((event) => <TableRow key={event.id}><TableCell className="whitespace-nowrap font-mono text-xs">{new Date(event.ts_utc).toLocaleString()}</TableCell><TableCell>{event.source}</TableCell><TableCell>{event.device_id ? (rooms.find((room) => room.device_id === event.device_id)?.device_name || `Hab ${event.device_id}`) : 'Local'}</TableCell><TableCell><Badge>{event.action}</Badge></TableCell><TableCell className="max-w-sm truncate" title={event.raw_json && !event.raw_json.includes('network_key') ? event.raw_json : undefined}>{eventDetail(event)}</TableCell></TableRow>) : <TableRow><TableCell colSpan={5} className="py-8 text-center text-slate-500">No local events yet.</TableCell></TableRow>}
+                {events.length ? events.map((event) => <TableRow key={event.id}><TableCell className="whitespace-nowrap font-mono text-xs">{new Date(event.ts_utc).toLocaleString()}</TableCell><TableCell>{event.source}</TableCell><TableCell>{event.device_id ? (roomsById.get(event.device_id)?.device_name || `Hab ${event.device_id}`) : 'Local'}</TableCell><TableCell><Badge>{event.action}</Badge></TableCell><TableCell className="max-w-sm truncate" title={event.raw_json && !event.raw_json.includes('network_key') ? event.raw_json : undefined}>{eventDetail(event)}</TableCell></TableRow>) : <TableRow><TableCell colSpan={5} className="py-8 text-center text-slate-500">No local events yet.</TableCell></TableRow>}
               </TableBody>
             </Table>
           </div>

@@ -2,8 +2,10 @@
 #include <ArduinoJson.h>
 #include <Preferences.h>
 #include <WiFi.h>
+#include <esp_idf_version.h>
 #include <esp_now.h>
 #include <esp_random.h>
+#include <esp_task_wdt.h>
 #include <psa/crypto.h>
 
 #include <string.h>
@@ -12,17 +14,22 @@ namespace {
 
 constexpr uint8_t SSR_PIN = 4;
 constexpr uint8_t STATUS_LED_PIN = 8;
-constexpr size_t MAX_LINE_LENGTH = 512;
+constexpr size_t MAX_LINE_LENGTH = 1024;
 constexpr size_t MAX_MESH_SIZE = 250;
 constexpr uint8_t MAX_TTL = 5;
 constexpr uint8_t TAG_LENGTH = 8;
 constexpr size_t KEY_LENGTH = 32;
-constexpr size_t LRU_SIZE = 64;
-constexpr size_t NODE_CAPACITY = 9;
+constexpr size_t LRU_SIZE = 256;
+constexpr size_t NODE_CAPACITY = 60;
+constexpr size_t MAX_PENDING = 4;
+constexpr size_t FORWARD_QUEUE_SIZE = 16;
+constexpr size_t RX_QUEUE_SIZE = 16;
+constexpr uint32_t SERIAL_WRITE_WAIT_MS = 50;
 constexpr uint32_t MAX_PULSE_MS = 600000;
 constexpr uint32_t MAX_WATCHDOG_MS = 60000;
-constexpr uint32_t OFFLINE_MS = 20000;
-constexpr uint32_t BEACON_MS = 5000;
+constexpr uint32_t DEFAULT_STATUS_INTERVAL_MS = 5000;
+constexpr uint32_t MIN_STATUS_INTERVAL_MS = 2000;
+constexpr uint32_t MAX_STATUS_INTERVAL_MS = 60000;
 constexpr uint32_t RETRY_BASE_MS = 300;
 constexpr uint8_t MAX_RETRIES = 3;
 constexpr char PREFS_NAMESPACE[] = "ssrmesh";
@@ -31,7 +38,7 @@ constexpr char KEY_DEVICE_ID[] = "device_id";
 constexpr char KEY_MOTEL_ID[] = "motel_id";
 constexpr char KEY_CHANNEL[] = "channel";
 constexpr char KEY_NETWORK_KEY[] = "net_key";
-constexpr char KEY_MSG_ID[] = "msg_id";
+constexpr char KEY_STATUS_INTERVAL_MS[] = "status_ms";
 
 #if defined(DEBUG_ALLOW_SRC)
 #error "DEBUG_ALLOW_SRC is prohibited in release firmware"
@@ -80,7 +87,8 @@ Role role = Role::LOCAL;
 uint32_t deviceId = 0;
 uint32_t motelId = 0;
 uint32_t bootId = 0;
-uint32_t messageId = 0;
+uint32_t messageSeq = 1;
+uint32_t statusIntervalMs = DEFAULT_STATUS_INTERVAL_MS;
 uint8_t channel = 1;
 uint8_t networkKey[KEY_LENGTH] = {};
 bool provisioned = false;
@@ -98,12 +106,14 @@ const char* fault = "";
 ReplayEntry replayCache[LRU_SIZE];
 uint32_t replayClock = 0;
 Neighbor neighbors[NODE_CAPACITY];
-PendingCommand pending;
-DeferredForward deferredForward;
-ReceivedFrame receivedFrames[4];
+PendingCommand pendingTable[MAX_PENDING];
+DeferredForward deferredForward[FORWARD_QUEUE_SIZE];
+uint8_t forwardHead = 0;
+uint8_t forwardTail = 0;
+ReceivedFrame receivedFrames[RX_QUEUE_SIZE];
 volatile uint8_t receiveHead = 0;
 volatile uint8_t receiveTail = 0;
-volatile bool receiveOverflow = false;
+volatile uint32_t rxOverflowCount = 0;
 const uint8_t broadcastMac[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
 
 bool hasElapsed(const uint32_t now, const uint32_t startedAt, const uint32_t duration) {
@@ -130,7 +140,8 @@ void setSsrState(const bool state) {
 }
 
 void sendJsonResponse(const bool ok, const char* error = nullptr, const char* action = nullptr,
-                      const uint32_t correlation = 0, const JsonObjectConst remoteStatus = JsonObjectConst()) {
+                      const uint32_t correlation = 0, const JsonObjectConst remoteStatus = JsonObjectConst(),
+                      const uint32_t target = 0) {
   JsonDocument response;
   response["ok"] = ok;
   response["ssr"] = remoteStatus.isNull() ? (ssrState ? 1 : 0) : remoteStatus["ssr"];
@@ -138,12 +149,15 @@ void sendJsonResponse(const bool ok, const char* error = nullptr, const char* ac
   response["watchdog_ms"] = remoteStatus.isNull() ? watchdogMs : remoteStatus["watchdog_ms"];
   response["uptime_ms"] = millis();
   response["fault"] = remoteStatus.isNull() ? fault : remoteStatus["fault"];
+  response["rx_overflow_count"] = rxOverflowCount;
   response["role"] = role == Role::MASTER ? "MASTER" : (role == Role::NODE ? "NODE" : "LOCAL");
   response["device_id"] = deviceId;
   if (!remoteStatus.isNull()) {
     response["target"] = remoteStatus["target"];
     response["rssi"] = remoteStatus["rssi"];
     response["hops"] = remoteStatus["hops"];
+  } else if (target != 0) {
+    response["target"] = target;
   }
   if (action != nullptr) response["action"] = action;
   if (correlation != 0) response["msg_id"] = correlation;
@@ -212,7 +226,10 @@ bool loadProvisioning() {
   channel = static_cast<uint8_t>(preferences.getUChar(KEY_CHANNEL, 0));
   const size_t keySize = preferences.getBytesLength(KEY_NETWORK_KEY);
   if (keySize == KEY_LENGTH) preferences.getBytes(KEY_NETWORK_KEY, networkKey, KEY_LENGTH);
-  messageId = preferences.getUInt(KEY_MSG_ID, 0);
+  statusIntervalMs = preferences.getUInt(KEY_STATUS_INTERVAL_MS, DEFAULT_STATUS_INTERVAL_MS);
+  if (statusIntervalMs < MIN_STATUS_INTERVAL_MS || statusIntervalMs > MAX_STATUS_INTERVAL_MS) {
+    statusIntervalMs = DEFAULT_STATUS_INTERVAL_MS;
+  }
   preferences.end();
   if (roleText == "MASTER") role = Role::MASTER;
   else if (roleText == "NODE") role = Role::NODE;
@@ -232,10 +249,23 @@ bool saveProvisioning(const char* roleText, const char* idText, const uint32_t m
                   preferences.putString(KEY_DEVICE_ID, idText) == strlen(idText) &&
                   preferences.putUInt(KEY_MOTEL_ID, motel) == sizeof(motel) &&
                   preferences.putUChar(KEY_CHANNEL, radioChannel) == sizeof(radioChannel) &&
-                  preferences.putBytes(KEY_NETWORK_KEY, key, KEY_LENGTH) == KEY_LENGTH &&
-                  preferences.putUInt(KEY_MSG_ID, 0) == sizeof(uint32_t);
+                  preferences.putBytes(KEY_NETWORK_KEY, key, KEY_LENGTH) == KEY_LENGTH;
   preferences.end();
   return ok;
+}
+
+bool saveStatusInterval(const uint32_t ms) {
+  if (ms < MIN_STATUS_INTERVAL_MS || ms > MAX_STATUS_INTERVAL_MS) return false;
+  if (!preferences.begin(PREFS_NAMESPACE, false)) return false;
+  const bool ok = preferences.putUInt(KEY_STATUS_INTERVAL_MS, ms) == sizeof(ms);
+  preferences.end();
+  if (ok) statusIntervalMs = ms;
+  return ok;
+}
+
+uint32_t offlineTimeoutMs() {
+  const uint64_t dynamic = static_cast<uint64_t>(statusIntervalMs) * 3 + 2000;
+  return static_cast<uint32_t>(max<uint64_t>(15000, dynamic));
 }
 
 bool calculateTag(const JsonDocument& envelope, uint8_t tag[TAG_LENGTH]) {
@@ -326,13 +356,9 @@ bool isDuplicateOrRemember(const JsonDocument& envelope) {
 
 uint32_t nextMessageId() {
   do {
-    ++messageId;
-  } while (messageId == 0);
-  if (preferences.begin(PREFS_NAMESPACE, false)) {
-    preferences.putUInt(KEY_MSG_ID, messageId);
-    preferences.end();
-  }
-  return messageId;
+    ++messageSeq;
+  } while (messageSeq == 0);
+  return messageSeq;
 }
 
 bool createEnvelope(JsonDocument& envelope, const char* type, const uint32_t destination,
@@ -368,10 +394,23 @@ Neighbor* findNeighbor(const uint32_t id) {
   return nullptr;
 }
 
+void sendNodeUpdate(const Neighbor& neighbor) {
+  JsonDocument event;
+  event["event"] = "NODE_UPDATE";
+  event["device_id"] = neighbor.deviceId;
+  event["online"] = neighbor.online;
+  event["ssr"] = neighbor.state;
+  event["rssi"] = neighbor.rssi;
+  event["hops"] = neighbor.nextHops;
+  serializeJson(event, Serial);
+  Serial.write('\n');
+}
+
 void observeNeighbor(const JsonDocument& envelope, const int8_t rssi) {
   const uint32_t id = envelope["src_id"].as<uint32_t>();
   if (id == 0 || id == deviceId) return;
   Neighbor* neighbor = findNeighbor(id);
+  const bool discovered = neighbor == nullptr;
   if (neighbor == nullptr) {
     for (Neighbor& candidate : neighbors) {
       if (!candidate.used) {
@@ -381,13 +420,17 @@ void observeNeighbor(const JsonDocument& envelope, const int8_t rssi) {
     }
   }
   if (neighbor == nullptr) return;
+  const uint8_t hops = envelope["hops"].as<uint8_t>();
+  const uint8_t state = envelope["payload"]["ssr"] | 0;
+  const bool changed = discovered || !neighbor->online || neighbor->state != state || neighbor->nextHops != hops;
   neighbor->used = true;
   neighbor->deviceId = id;
-  neighbor->nextHops = envelope["hops"].as<uint8_t>();
-  neighbor->state = envelope["payload"]["ssr"] | 0;
+  neighbor->nextHops = hops;
+  neighbor->state = state;
   neighbor->rssi = rssi;
   neighbor->seenAt = millis();
   neighbor->online = true;
+  if (role == Role::MASTER && changed) sendNodeUpdate(*neighbor);
 }
 
 bool validBeaconPayload(const JsonObjectConst payload) {
@@ -428,6 +471,11 @@ bool validOperation(const JsonObjectConst payload, const char*& operation) {
     return hasExactFields(payload, {"cmd", "ms"}) && payload["ms"].is<uint32_t>() &&
            payload["ms"].as<uint32_t>() <= MAX_WATCHDOG_MS;
   }
+  if (strcmp(operation, "SET_INTERVAL") == 0) {
+    return hasExactFields(payload, {"cmd", "ms"}) && payload["ms"].is<uint32_t>() &&
+           payload["ms"].as<uint32_t>() >= MIN_STATUS_INTERVAL_MS &&
+           payload["ms"].as<uint32_t>() <= MAX_STATUS_INTERVAL_MS;
+  }
   return false;
 }
 
@@ -456,8 +504,11 @@ bool applyNodeOperation(const JsonObjectConst payload, const char*& error) {
     pulseDurationMs = payload["ms"].as<uint32_t>();
     fault = "";
     setSsrState(true);
-  } else {
+  } else if (strcmp(operation, "WATCHDOG") == 0) {
     watchdogMs = payload["ms"].as<uint32_t>();
+  } else if (!saveStatusInterval(payload["ms"].as<uint32_t>())) {
+    error = "NVS write failed";
+    return false;
   }
   return true;
 }
@@ -491,19 +542,23 @@ void handleAuthenticatedEnvelope(const ReceivedFrame& frame) {
   const JsonObjectConst payload = envelope["payload"].as<JsonObjectConst>();
   if ((strcmp(type, "BEACON") == 0 && !validBeaconPayload(payload)) ||
       (strcmp(type, "ACK") == 0 && !validAckPayload(payload))) return;
-  if (strcmp(type, "CMD") == 0 && destination == deviceId && role == Role::NODE) {
+  if (strcmp(type, "CMD") == 0 && role == Role::NODE &&
+      (destination == deviceId || destination == motelId)) {
     const char* error = nullptr;
     const bool accepted = applyNodeOperation(envelope["payload"].as<JsonObjectConst>(), error);
-    sendAck(envelope, accepted, error);
-    return;
+    if (destination == deviceId) sendAck(envelope, accepted, error);
+    if (destination != motelId) return;
   }
   if (strcmp(type, "ACK") == 0 && destination == deviceId && role == Role::MASTER) {
     const uint32_t ref = envelope["payload"]["ref_msg_id"] | 0;
-    if (pending.used && ref == pending.msgId) {
+    const uint32_t source = envelope["src_id"].as<uint32_t>();
+    for (PendingCommand& pending : pendingTable) {
+      if (!pending.used || source != pending.dstId || ref != pending.msgId) continue;
+      const uint32_t id = pending.msgId;
       pending.used = false;
       const bool accepted = envelope["payload"]["accepted"] | false;
       JsonDocument remoteStatus;
-      remoteStatus["target"] = envelope["src_id"];
+      remoteStatus["target"] = source;
       remoteStatus["ssr"] = envelope["payload"]["ssr"];
       remoteStatus["pulse_active"] = envelope["payload"]["pulse_active"];
       remoteStatus["watchdog_ms"] = envelope["payload"]["watchdog_ms"];
@@ -511,24 +566,27 @@ void handleAuthenticatedEnvelope(const ReceivedFrame& frame) {
       remoteStatus["rssi"] = frame.rssi;
       remoteStatus["hops"] = envelope["hops"];
       sendJsonResponse(accepted, accepted ? nullptr : (envelope["payload"]["error"] | "ACK rejected"),
-                       "ACK", pending.msgId, remoteStatus.as<JsonObjectConst>());
+                       "ACK", id, remoteStatus.as<JsonObjectConst>());
+      break;
     }
     return;
   }
   if (destination == deviceId) return;
   if (envelope["ttl"].as<uint8_t>() == 0 || role == Role::LOCAL) return;
-  if (!deferredForward.used) {
-    deferredForward.used = true;
-    deferredForward.dueAt = millis() + jitter(5, 25);
-    deferredForward.frame = frame;
-  }
+  const uint8_t next = static_cast<uint8_t>((forwardHead + 1) % FORWARD_QUEUE_SIZE);
+  if (next == forwardTail) return;
+  DeferredForward& deferred = deferredForward[forwardHead];
+  deferred.used = true;
+  deferred.dueAt = millis() + jitter(5, 25);
+  deferred.frame = frame;
+  forwardHead = next;
 }
 
 void onReceive(const esp_now_recv_info_t* info, const uint8_t* data, int length) {
   if (data == nullptr || length <= 0 || static_cast<size_t>(length) > MAX_MESH_SIZE || !provisioned) return;
-  const uint8_t next = static_cast<uint8_t>((receiveHead + 1) % 4);
+  const uint8_t next = static_cast<uint8_t>((receiveHead + 1) % RX_QUEUE_SIZE);
   if (next == receiveTail) {
-    receiveOverflow = true;
+    rxOverflowCount = rxOverflowCount + 1;
     return;
   }
   ReceivedFrame& target = receivedFrames[receiveHead];
@@ -575,15 +633,23 @@ bool startRemoteCommand(const JsonDocument& command, const char*& error) {
     error = "MASTER role required";
     return false;
   }
-  if (pending.used) {
-    error = "command pending";
-    return false;
-  }
   bool valid = false;
   const uint32_t destination = static_cast<uint32_t>(readIntegerField(command, "target", 1,
                                                                       static_cast<int32_t>(0x7fffffff), valid));
   if (!valid || findNeighbor(destination) == nullptr) {
     error = "target is not a known node";
+    return false;
+  }
+  PendingCommand* pending = nullptr;
+  for (PendingCommand& slot : pendingTable) {
+    if (slot.used && slot.dstId == destination) {
+      error = "command pending for target";
+      return false;
+    }
+    if (pending == nullptr && !slot.used) pending = &slot;
+  }
+  if (pending == nullptr) {
+    error = "pending command table full";
     return false;
   }
   JsonDocument payload;
@@ -597,55 +663,87 @@ bool startRemoteCommand(const JsonDocument& command, const char*& error) {
     return false;
   }
   JsonDocument envelope;
-  pending.used = true;
-  pending.dstId = destination;
-  pending.msgId = nextMessageId();
-  pending.ttl = MAX_TTL;
-  pending.estimatedHops = estimatedHops(destination);
-  pending.attempt = 0;
-  pending.dueAt = millis() + RETRY_BASE_MS * pending.estimatedHops;
-  pending.payload.set(payload);
-  if (!createEnvelope(envelope, "CMD", destination, payload, pending.ttl, pending.msgId)) {
-    pending.used = false;
+  pending->used = true;
+  pending->dstId = destination;
+  pending->msgId = nextMessageId();
+  pending->ttl = MAX_TTL;
+  pending->estimatedHops = estimatedHops(destination);
+  pending->attempt = 0;
+  pending->dueAt = millis() + RETRY_BASE_MS * pending->estimatedHops;
+  pending->payload.set(payload);
+  if (!createEnvelope(envelope, "CMD", destination, payload, pending->ttl, pending->msgId)) {
+    pending->used = false;
     error = "envelope creation failed";
     return false;
   }
-  sendJsonResponse(true, nullptr, "PENDING", pending.msgId);
+  sendJsonResponse(true, nullptr, "PENDING", pending->msgId, JsonObjectConst(), destination);
   sendEnvelope(envelope);
   return true;
 }
 
 void processPendingCommand() {
-  if (!pending.used || !deadlineReached(millis(), pending.dueAt)) return;
-  if (pending.attempt >= MAX_RETRIES) {
-    const uint32_t id = pending.msgId;
-    pending.used = false;
-    sendJsonResponse(false, "command timeout", "TIMEOUT", id);
-    return;
+  const uint32_t now = millis();
+  for (PendingCommand& pending : pendingTable) {
+    if (!pending.used || !deadlineReached(now, pending.dueAt)) continue;
+    if (pending.attempt >= MAX_RETRIES) {
+      const uint32_t id = pending.msgId;
+      const uint32_t target = pending.dstId;
+      pending.used = false;
+      sendJsonResponse(false, "command timeout", "TIMEOUT", id, JsonObjectConst(), target);
+      continue;
+    }
+    ++pending.attempt;
+    const uint32_t backoff = 300UL << (pending.attempt - 1);
+    const uint32_t jittered = jitter(backoff * 80 / 100, backoff * 120 / 100);
+    pending.dueAt = now + RETRY_BASE_MS * pending.estimatedHops + jittered;
+    JsonDocument envelope;
+    if (createEnvelope(envelope, "CMD", pending.dstId, pending.payload, pending.ttl, pending.msgId)) {
+      sendEnvelope(envelope);
+    }
   }
-  ++pending.attempt;
-  const uint32_t backoff = 300UL << (pending.attempt - 1);
-  const uint32_t jittered = jitter(backoff * 80 / 100, backoff * 120 / 100);
-  pending.dueAt = millis() + RETRY_BASE_MS * pending.estimatedHops + jittered;
-  JsonDocument envelope;
-  if (createEnvelope(envelope, "CMD", pending.dstId, pending.payload, pending.ttl, pending.msgId)) sendEnvelope(envelope);
+}
+
+bool writeSerialChunk(const char* data, const size_t length) {
+  size_t offset = 0;
+  while (offset < length) {
+    size_t available = Serial.availableForWrite();
+    if (available == 0) {
+      const uint32_t startedAt = millis();
+      while (Serial.availableForWrite() == 0 && !hasElapsed(millis(), startedAt, SERIAL_WRITE_WAIT_MS)) {
+        delay(1);
+      }
+      available = Serial.availableForWrite();
+      if (available == 0) return false;
+    }
+    const size_t written = Serial.write(reinterpret_cast<const uint8_t*>(data + offset),
+                                       min(available, length - offset));
+    if (written == 0) return false;
+    offset += written;
+  }
+  return true;
 }
 
 void sendNodeList() {
-  JsonDocument response;
-  response["ok"] = true;
-  JsonArray nodes = response["nodes"].to<JsonArray>();
-  for (Neighbor& neighbor : neighbors) {
+  constexpr char prefix[] = "{\"ok\":true,\"nodes\":[";
+  if (!writeSerialChunk(prefix, sizeof(prefix) - 1)) return;
+  bool first = true;
+  for (const Neighbor& neighbor : neighbors) {
     if (!neighbor.used) continue;
-    JsonObject node = nodes.add<JsonObject>();
+    JsonDocument node;
     node["device_id"] = neighbor.deviceId;
     node["online"] = neighbor.online;
     node["ssr"] = neighbor.state;
     node["hops"] = neighbor.nextHops;
     node["rssi"] = neighbor.rssi;
+    char buffer[160];
+    const size_t length = serializeJson(node, buffer, sizeof(buffer));
+    if (length == 0 || length >= sizeof(buffer) ||
+        (!first && !writeSerialChunk(",", 1)) || !writeSerialChunk(buffer, length)) {
+      return;
+    }
+    first = false;
   }
-  serializeJson(response, Serial);
-  Serial.write('\n');
+  writeSerialChunk("]}\n", 3);
 }
 
 void sendNodeInfo() {
@@ -657,7 +755,8 @@ void sendNodeInfo() {
   response["motel_id"] = motelId;
   response["channel"] = channel;
   response["boot_id"] = bootId;
-  response["msg_id"] = messageId;
+  response["msg_id"] = messageSeq;
+  response["rx_overflow_count"] = rxOverflowCount;
   serializeJson(response, Serial);
   Serial.write('\n');
 }
@@ -734,6 +833,26 @@ void dispatchCommand(const char* line) {
   if (!command.is<JsonObject>()) return sendJsonResponse(false, "command must be an object");
   if (!command["cmd"].is<const char*>()) return sendJsonResponse(false, "cmd must be a string");
   const char* cmd = command["cmd"].as<const char*>();
+  if (strcmp(cmd, "SET_INTERVAL") == 0) {
+    bool valid = false;
+    const uint32_t ms = static_cast<uint32_t>(readIntegerField(
+        command, "ms", MIN_STATUS_INTERVAL_MS, MAX_STATUS_INTERVAL_MS, valid));
+    if (!hasExactFields(command.as<JsonObjectConst>(), {"cmd", "ms"}) || !valid) {
+      return sendJsonResponse(false, "ms must be 2000..60000");
+    }
+    if (!saveStatusInterval(ms)) return sendJsonResponse(false, "NVS write failed");
+    if (role == Role::MASTER && provisioned) {
+      JsonDocument payload;
+      payload["cmd"] = "SET_INTERVAL";
+      payload["ms"] = ms;
+      JsonDocument envelope;
+      if (!createEnvelope(envelope, "CMD", motelId, payload, MAX_TTL) || !sendEnvelope(envelope)) {
+        return sendJsonResponse(false, "mesh config send failed", "SET_INTERVAL");
+      }
+    }
+    sendJsonResponse(true, nullptr, "SET_INTERVAL");
+    return;
+  }
   if (strcmp(cmd, "PROVISION") == 0) {
     const char* error = nullptr;
     if (provisioned) return sendJsonResponse(false, "device already provisioned");
@@ -802,22 +921,25 @@ void processRadio() {
   while (receiveTail != receiveHead) {
     ReceivedFrame frame;
     frame = receivedFrames[receiveTail];
-    receiveTail = static_cast<uint8_t>((receiveTail + 1) % 4);
+    receiveTail = static_cast<uint8_t>((receiveTail + 1) % RX_QUEUE_SIZE);
     handleAuthenticatedEnvelope(frame);
   }
-  if (receiveOverflow) {
-    receiveOverflow = false;
-  }
-  if (deferredForward.used && deadlineReached(millis(), deferredForward.dueAt)) {
-    deferredForward.used = false;
-    JsonDocument envelope;
-    if (deserializeJson(envelope, deferredForward.frame.data, deferredForward.frame.length) ==
-            DeserializationError::Ok && verifyEnvelope(envelope) && envelope["ttl"].as<uint8_t>() > 0) {
-      const uint8_t ttl = envelope["ttl"].as<uint8_t>();
-      envelope["ttl"] = static_cast<uint8_t>(ttl - 1);
-      envelope["hops"] = static_cast<uint8_t>(envelope["hops"].as<uint8_t>() + 1);
-      sendEnvelope(envelope);
+  while (forwardTail != forwardHead) {
+    DeferredForward& deferred = deferredForward[forwardTail];
+    if (deferred.used && deadlineReached(millis(), deferred.dueAt)) {
+      deferred.used = false;
+      forwardTail = static_cast<uint8_t>((forwardTail + 1) % FORWARD_QUEUE_SIZE);
+      JsonDocument envelope;
+      if (deserializeJson(envelope, deferred.frame.data, deferred.frame.length) == DeserializationError::Ok &&
+          verifyEnvelope(envelope) && envelope["ttl"].as<uint8_t>() > 0) {
+        const uint8_t ttl = envelope["ttl"].as<uint8_t>();
+        envelope["ttl"] = static_cast<uint8_t>(ttl - 1);
+        envelope["hops"] = static_cast<uint8_t>(envelope["hops"].as<uint8_t>() + 1);
+        sendEnvelope(envelope);
+      }
+      continue;
     }
+    break;
   }
 }
 
@@ -844,11 +966,15 @@ void processMeshTimers() {
   const uint32_t now = millis();
   if (role == Role::NODE && deadlineReached(now, nextBeaconAt)) {
     sendBeacon();
-    nextBeaconAt = now + BEACON_MS + jitter(0, 1500);
+    const uint32_t spread = statusIntervalMs / 5;
+    nextBeaconAt = now + jitter(statusIntervalMs - spread, statusIntervalMs + spread);
   }
   if (role == Role::MASTER) {
     for (Neighbor& neighbor : neighbors) {
-      if (neighbor.used && neighbor.online && hasElapsed(now, neighbor.seenAt, OFFLINE_MS)) neighbor.online = false;
+      if (neighbor.used && neighbor.online && hasElapsed(now, neighbor.seenAt, offlineTimeoutMs())) {
+        neighbor.online = false;
+        sendNodeUpdate(neighbor);
+      }
     }
     processPendingCommand();
   }
@@ -862,18 +988,31 @@ void setup() {
   pinMode(STATUS_LED_PIN, OUTPUT);
   digitalWrite(STATUS_LED_PIN, HIGH);
   Serial.begin(115200);
+  Serial.setRxBufferSize(1024);
   Serial.setTxTimeoutMs(0);
+#if ESP_IDF_VERSION_MAJOR >= 5
+  esp_task_wdt_config_t watchdogConfig = {
+      .timeout_ms = 10000,
+      .idle_core_mask = 0,
+      .trigger_panic = true,
+  };
+  esp_task_wdt_init(&watchdogConfig);
+#else
+  esp_task_wdt_init(10, true);
+#endif
+  esp_task_wdt_add(nullptr);
   lastHostActivityMs = millis();
   bootId = esp_random();
   if (bootId == 0) bootId = 1;
   if (psa_crypto_init() != PSA_SUCCESS) fault = "crypto initialization failed";
   loadProvisioning();
   if (provisioned && !startRadio()) fault = "radio initialization failed";
-  nextBeaconAt = millis() + jitter(0, 1500);
+  nextBeaconAt = millis() + jitter(0, statusIntervalMs);
   updateStatusLed();
 }
 
 void loop() {
+  esp_task_wdt_reset();
   processSerial();
   processRadio();
   processTimers();

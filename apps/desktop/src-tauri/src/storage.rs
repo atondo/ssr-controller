@@ -26,12 +26,20 @@ pub struct Event {
     pub device_id: Option<String>,
 }
 
+pub struct RoomObservation {
+    pub device_id: String,
+    pub ssr: u8,
+    pub rssi: Option<i16>,
+    pub hops: Option<u8>,
+    pub online: bool,
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Room {
     pub device_id: String,
     pub device_name: String,
-    pub desired_state: i64,
-    pub last_known_state: Option<i64>,
+    pub desired_ssr: i64,
+    pub reported_ssr: Option<i64>,
     pub rssi: Option<i64>,
     pub hops: Option<i64>,
     pub online: bool,
@@ -52,6 +60,11 @@ impl Storage {
     }
 
     fn from_connection(connection: Connection) -> Result<Self, StorageError> {
+        connection.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA busy_timeout=5000;",
+        )?;
         let storage = Self {
             connection: Mutex::new(connection),
         };
@@ -81,27 +94,32 @@ impl Storage {
             CREATE TABLE IF NOT EXISTS rooms (
                 device_id TEXT PRIMARY KEY,
                 device_name TEXT NOT NULL,
-                desired_state INTEGER NOT NULL DEFAULT 0,
-                last_known_state INTEGER,
+                desired_ssr INTEGER NOT NULL DEFAULT 0,
+                reported_ssr INTEGER,
                 rssi INTEGER,
                 hops INTEGER,
                 online INTEGER NOT NULL DEFAULT 0,
                 last_seen_utc TEXT
             );",
         )?;
-        let events_has_device_id: bool = connection
-            .prepare("PRAGMA table_info(events)")?
-            .query_map([], |row| row.get::<_, String>(1))?
-            .filter_map(Result::ok)
-            .any(|name| name == "device_id");
+        let events_has_device_id = table_has_column(&connection, "events", "device_id")?;
         if !events_has_device_id {
             connection.execute("ALTER TABLE events ADD COLUMN device_id TEXT", ())?;
         }
-        connection.execute(
-            "INSERT INTO settings(key, value) VALUES ('watchdog_preference', '0') ON CONFLICT(key) DO NOTHING",
-            (),
+        connection.execute_batch(
+            "INSERT INTO settings(key, value) VALUES ('watchdog_preference', '0') ON CONFLICT(key) DO NOTHING;
+             INSERT INTO settings(key, value) VALUES ('status_interval_ms', '5000') ON CONFLICT(key) DO NOTHING;",
         )?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn journal_mode_for_test(&self) -> Result<String, StorageError> {
+        Ok(self
+            .connection
+            .lock()
+            .map_err(|_| StorageError::Lock)?
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))?)
     }
 
     pub fn get_setting(&self, key: &str) -> Result<String, StorageError> {
@@ -201,15 +219,15 @@ impl Storage {
     pub fn list_rooms(&self) -> Result<Vec<Room>, StorageError> {
         let connection = self.connection.lock().map_err(|_| StorageError::Lock)?;
         let mut statement = connection.prepare(
-            "SELECT device_id, device_name, desired_state, last_known_state, rssi, hops, online, last_seen_utc
+            "SELECT device_id, device_name, desired_ssr, reported_ssr, rssi, hops, online, last_seen_utc
              FROM rooms ORDER BY device_name, device_id",
         )?;
         let rows = statement.query_map([], |row| {
             Ok(Room {
                 device_id: row.get(0)?,
                 device_name: row.get(1)?,
-                desired_state: row.get(2)?,
-                last_known_state: row.get(3)?,
+                desired_ssr: row.get(2)?,
+                reported_ssr: row.get(3)?,
                 rssi: row.get(4)?,
                 hops: row.get(5)?,
                 online: row.get::<_, i64>(6)? != 0,
@@ -240,8 +258,8 @@ impl Storage {
             .lock()
             .map_err(|_| StorageError::Lock)?
             .execute(
-                "INSERT INTO rooms(device_id, device_name, desired_state) VALUES (?1, ?1, ?2)
-             ON CONFLICT(device_id) DO UPDATE SET desired_state = excluded.desired_state",
+                "INSERT INTO rooms(device_id, device_name, desired_ssr) VALUES (?1, ?1, ?2)
+             ON CONFLICT(device_id) DO UPDATE SET desired_ssr = excluded.desired_ssr",
                 params![device_id, i64::from(desired_state)],
             )?;
         Ok(())
@@ -249,11 +267,11 @@ impl Storage {
 
     pub fn get_room(&self, device_id: &str) -> Result<Option<Room>, StorageError> {
         self.connection.lock().map_err(|_| StorageError::Lock)?.query_row(
-            "SELECT device_id, device_name, desired_state, last_known_state, rssi, hops, online, last_seen_utc
+            "SELECT device_id, device_name, desired_ssr, reported_ssr, rssi, hops, online, last_seen_utc
              FROM rooms WHERE device_id = ?1", [device_id], |row| {
                 Ok(Room {
-                    device_id: row.get(0)?, device_name: row.get(1)?, desired_state: row.get(2)?,
-                    last_known_state: row.get(3)?, rssi: row.get(4)?, hops: row.get(5)?,
+                    device_id: row.get(0)?, device_name: row.get(1)?, desired_ssr: row.get(2)?,
+                    reported_ssr: row.get(3)?, rssi: row.get(4)?, hops: row.get(5)?,
                     online: row.get::<_, i64>(6)? != 0, last_seen_utc: row.get(7)?,
                 })
             }).optional().map_err(StorageError::from)
@@ -263,20 +281,78 @@ impl Storage {
         &self,
         device_id: &str,
         ssr: u8,
-        rssi: i16,
-        hops: u8,
+        rssi: Option<i16>,
+        hops: Option<u8>,
         online: bool,
     ) -> Result<(), StorageError> {
         self.connection.lock().map_err(|_| StorageError::Lock)?.execute(
-            "INSERT INTO rooms(device_id, device_name, desired_state, last_known_state, rssi, hops, online, last_seen_utc)
-             VALUES (?1, ?1, 0, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(device_id) DO UPDATE SET last_known_state = excluded.last_known_state,
+            "INSERT INTO rooms(device_id, device_name, desired_ssr, reported_ssr, rssi, hops, online, last_seen_utc)
+             VALUES (?1, ?1, ?2, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(device_id) DO UPDATE SET reported_ssr = excluded.reported_ssr,
              rssi = excluded.rssi, hops = excluded.hops, online = excluded.online,
              last_seen_utc = excluded.last_seen_utc",
             params![device_id, i64::from(ssr), rssi, hops, online as i64, Utc::now().to_rfc3339()],
         )?;
         Ok(())
     }
+
+    pub fn set_room_online(&self, device_id: &str, online: bool) -> Result<(), StorageError> {
+        self.connection
+            .lock()
+            .map_err(|_| StorageError::Lock)?
+            .execute(
+                "INSERT INTO rooms(device_id, device_name, desired_ssr, online)
+                 VALUES (?1, ?1, 0, ?2)
+                 ON CONFLICT(device_id) DO UPDATE SET online = excluded.online",
+                params![device_id, online as i64],
+            )?;
+        Ok(())
+    }
+
+    pub fn replace_rooms(&self, rooms: &[RoomObservation]) -> Result<(), StorageError> {
+        let mut connection = self.connection.lock().map_err(|_| StorageError::Lock)?;
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            "CREATE TEMP TABLE IF NOT EXISTS incoming_rooms(device_id TEXT PRIMARY KEY)",
+            (),
+        )?;
+        transaction.execute("DELETE FROM incoming_rooms", ())?;
+        for room in rooms {
+            transaction.execute(
+                "INSERT INTO incoming_rooms(device_id) VALUES (?1)",
+                [&room.device_id],
+            )?;
+            transaction.execute(
+                "INSERT INTO rooms(device_id, device_name, desired_ssr, reported_ssr, rssi, hops, online, last_seen_utc)
+                 VALUES (?1, ?1, ?2, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(device_id) DO UPDATE SET reported_ssr = excluded.reported_ssr,
+                 rssi = excluded.rssi, hops = excluded.hops, online = excluded.online,
+                 last_seen_utc = excluded.last_seen_utc",
+                params![room.device_id, i64::from(room.ssr), room.rssi, room.hops, room.online as i64, Utc::now().to_rfc3339()],
+            )?;
+        }
+        transaction.execute(
+            "UPDATE rooms SET online = 0 WHERE device_id NOT IN (SELECT device_id FROM incoming_rooms)",
+            (),
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+}
+
+fn table_has_column(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+) -> Result<bool, rusqlite::Error> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
+    for name in columns {
+        if name? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 trait OptionalRow<T> {

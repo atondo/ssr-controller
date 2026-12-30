@@ -44,6 +44,16 @@ fn start_pulse(controller: State<'_, Controller>, ms: u32) -> Result<(), String>
 }
 
 #[tauri::command]
+fn get_status_interval(controller: State<'_, Controller>) -> Result<u32, String> {
+    controller.get_status_interval()
+}
+
+#[tauri::command]
+fn set_status_interval(controller: State<'_, Controller>, ms: u32) -> Result<(), String> {
+    controller.set_status_interval(ms)
+}
+
+#[tauri::command]
 fn set_watchdog(controller: State<'_, Controller>, ms: u32) -> Result<(), String> {
     controller.set_watchdog(ms)
 }
@@ -123,7 +133,7 @@ fn provision_usb(
 }
 
 #[tauri::command]
-fn refresh_nodes(controller: State<'_, Controller>) -> Result<(), String> {
+fn refresh_nodes(controller: State<'_, Controller>) -> Result<Vec<Room>, String> {
     controller.refresh_nodes()
 }
 
@@ -148,6 +158,8 @@ pub fn run() {
             get_status,
             set_state,
             start_pulse,
+            get_status_interval,
+            set_status_interval,
             set_watchdog,
             list_events,
             list_settings,

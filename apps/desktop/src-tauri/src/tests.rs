@@ -1,5 +1,8 @@
 use crate::connection::{classify_connection_transition, ConnectionPhase, ReconnectState};
-use crate::protocol::{parse_response, HostCommand, NdjsonParser, ProtocolError};
+use crate::controller::ControllerHarness;
+use crate::protocol::{
+    parse_node_update, parse_response, HostCommand, NdjsonParser, ProtocolError,
+};
 use crate::serial::{open_port, rank_ports, write_command, PortCandidate};
 use crate::storage::Storage;
 
@@ -88,6 +91,26 @@ fn parser_accepts_complete_protocol_response_and_rejects_invalid_ranges() {
             r#"{"ok":true,"ssr":0,"pulse_active":false,"watchdog_ms":60001,"uptime_ms":1,"fault":""}"#
         ),
         Err(ProtocolError::InvalidWatchdog(60_001))
+    ));
+}
+
+#[test]
+fn node_update_parser_accepts_optional_radio_fields_and_rejects_invalid_ssr() {
+    let event = parse_node_update(
+        r#"{"event":"NODE_UPDATE","device_id":101,"online":true,"ssr":1,"rssi":-49,"hops":0}"#,
+    )
+    .unwrap();
+    assert_eq!(event.device_id, 101);
+    assert_eq!(event.ssr, 1);
+    assert_eq!(event.rssi, Some(-49));
+    assert_eq!(event.hops, Some(0));
+    assert!(
+        parse_node_update(r#"{"event":"NODE_UPDATE","device_id":102,"online":false,"ssr":0}"#,)
+            .is_ok()
+    );
+    assert!(matches!(
+        parse_node_update(r#"{"event":"NODE_UPDATE","device_id":101,"online":true,"ssr":2}"#,),
+        Err(ProtocolError::InvalidSsr(2))
     ));
 }
 
@@ -222,6 +245,323 @@ fn serialport_pty_disconnect_returns_clean_eof() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn master_node_info_status_and_nodes_update_authoritative_state_and_rooms() {
+    let mut harness = ControllerHarness::new();
+    let node_info = r#"{"ok":true,"provisioned":true,"role":"MASTER","device_id":1,"motel_id":9,"channel":4,"boot_id":17}"#;
+    let status = r#"{"ok":true,"role":"MASTER","device_id":1,"ssr":0,"pulse_active":false,"watchdog_ms":0,"uptime_ms":42,"fault":""}"#;
+    let nodes =
+        r#"{"ok":true,"nodes":[{"device_id":7,"online":true,"ssr":1,"hops":2,"rssi":-61}]}"#;
+
+    harness.receive_pty(&[node_info]);
+    assert_eq!(harness.role().as_deref(), Some("MASTER"));
+    assert_eq!(harness.emitted_status().role.as_deref(), Some("MASTER"));
+    assert_eq!(
+        harness.queued_commands(),
+        vec![
+            "{\"cmd\":\"SET_INTERVAL\",\"ms\":5000}",
+            "{\"cmd\":\"NODES\"}",
+            "{\"cmd\":\"STATUS\"}",
+        ]
+    );
+
+    harness.receive_pty(&[status]);
+    assert_eq!(harness.role().as_deref(), Some("MASTER"));
+    assert_eq!(harness.last_status().role.as_deref(), Some("MASTER"));
+
+    harness.receive_pty(&[nodes]);
+    let room = harness
+        .room("7")
+        .expect("MASTER NODES response populates room");
+    assert!(room.online);
+    assert_eq!(room.reported_ssr, Some(1));
+    assert_eq!(room.rssi, Some(-61));
+    assert_eq!(room.hops, Some(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn repeated_set_interval_ack_with_role_does_not_resync_interval() {
+    let mut harness = ControllerHarness::new();
+    let responses = [
+        r#"{"ok":true,"provisioned":true,"role":"MASTER","device_id":1,"motel_id":9,"channel":4,"boot_id":17}"#,
+        r#"{"ok":true,"role":"MASTER","device_id":1,"ssr":0,"pulse_active":false,"watchdog_ms":0,"uptime_ms":100,"fault":"","action":"SET_INTERVAL"}"#,
+        r#"{"ok":true,"role":"MASTER","device_id":1,"ssr":0,"pulse_active":false,"watchdog_ms":0,"uptime_ms":200,"fault":"","action":"SET_INTERVAL"}"#,
+    ];
+
+    harness.receive_pty(&responses);
+
+    assert!(harness.count_serialized_set_intervals() <= 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn nodes_pty_replaces_rooms_for_empty_and_three_node_snapshots() {
+    use crate::protocol::parse_nodes_response;
+    use serialport::SerialPort;
+    use std::io::{Read, Write};
+
+    let empty = r#"{"ok":true,"nodes":[]}"#;
+    let three = r#"{"ok":true,"nodes":[{"device_id":101,"online":true,"ssr":false},{"device_id":102,"online":true,"ssr":1,"hops":1,"rssi":-60},{"device_id":103,"online":false,"ssr":true,"hops":2,"rssi":-80}]}"#;
+    let (mut peer, slave) = serialport::TTYPort::pair().expect("PTY pair");
+    let mut port = open_port(&slave.name().expect("PTY path")).expect("open PTY");
+    peer.write_all(format!("{empty}\n{three}\n").as_bytes())
+        .unwrap();
+    let mut buffer = [0; 512];
+    let count = port.read(&mut buffer).expect("read responses");
+    let lines = NdjsonParser::default().push(&buffer[..count]);
+    let parsed = lines
+        .into_iter()
+        .map(|line| parse_nodes_response(&line.unwrap()).unwrap())
+        .collect::<Vec<_>>();
+
+    assert!(parsed[0].ok && parsed[0].nodes.is_empty());
+    assert_eq!(parsed[1].nodes.len(), 3);
+    assert_eq!(parsed[1].nodes[0].ssr, 0);
+    assert_eq!(parsed[1].nodes[2].ssr, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn node_update_push_preserves_custom_name_and_desired_state_and_emits_rooms() {
+    let mut harness = ControllerHarness::new();
+    harness.receive_pty(&[
+        r#"{"ok":true,"nodes":[{"device_id":101,"online":true,"ssr":0,"hops":1,"rssi":-50}]}"#,
+    ]);
+    harness.rename_room("101", "Office");
+    harness.set_desired_state("101", 1);
+
+    harness.receive_pty(&[
+        r#"{"event":"NODE_UPDATE","device_id":101,"online":true,"ssr":1,"rssi":-49,"hops":0}"#,
+    ]);
+
+    let room = harness.room("101").expect("updated room");
+    assert_eq!(room.device_name, "Office");
+    assert_eq!(room.desired_ssr, 1);
+    assert_eq!(room.reported_ssr, Some(1));
+    assert_eq!(harness.emitted_rooms(), &[room]);
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_remote_timeout_does_not_block_other_target_ack() {
+    let mut harness = ControllerHarness::new();
+    harness.queue_remote(HostCommand::Set {
+        state: 1,
+        target: Some(101),
+    });
+    harness.queue_remote(HostCommand::Set {
+        state: 1,
+        target: Some(102),
+    });
+    harness.receive_pty(&[
+        r#"{"ok":true,"action":"PENDING","msg_id":41,"target":101}"#,
+        r#"{"ok":true,"action":"PENDING","msg_id":42,"target":102}"#,
+        r#"{"ok":false,"action":"TIMEOUT","msg_id":41,"target":101,"error":"mesh timeout"}"#,
+        r#"{"ok":true,"action":"ACK","msg_id":42,"target":102,"ssr":1,"rssi":-60,"hops":1}"#,
+    ]);
+
+    assert_eq!(harness.pending_count(), 0);
+    assert!(!harness.room("101").unwrap().online);
+    assert!(harness.room("102").unwrap().online);
+    assert_eq!(harness.room("102").unwrap().reported_ssr, Some(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn node_update_reconciles_different_desired_state_without_duplicate_set() {
+    let mut harness = ControllerHarness::new();
+    harness.set_desired_state("101", 1);
+
+    harness.receive_pty(&[
+        r#"{"event":"NODE_UPDATE","device_id":101,"online":true,"ssr":0,"rssi":-49,"hops":0}"#,
+        r#"{"event":"NODE_UPDATE","device_id":101,"online":true,"ssr":0,"rssi":-48,"hops":0}"#,
+    ]);
+
+    assert_eq!(
+        harness.queued_commands(),
+        vec![r#"{"cmd":"SET","state":1,"target":101}"#]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_pending_then_ack_matches_msg_id_and_updates_room() {
+    let mut harness = ControllerHarness::new();
+    harness.queue_remote(HostCommand::Set {
+        state: 1,
+        target: Some(7),
+    });
+    harness.receive_pty(&[
+        r#"{"ok":true,"action":"PENDING","msg_id":41,"ssr":0,"pulse_active":false,"watchdog_ms":0,"uptime_ms":1,"fault":""}"#,
+        r#"{"ok":true,"action":"ACK","msg_id":41,"rssi":-60,"hops":1,"ssr":1,"pulse_active":false,"watchdog_ms":0,"uptime_ms":2,"fault":""}"#,
+    ]);
+
+    assert_eq!(harness.emitted_status().target, Some(7));
+    assert_eq!(harness.emitted_status().msg_id, Some(41));
+    assert_eq!(harness.emitted_status().action.as_deref(), Some("ACK"));
+    assert_eq!(harness.pending_count(), 0);
+    assert_eq!(harness.room("7").unwrap().reported_ssr, Some(1));
+    assert_eq!(
+        harness.events()[0]
+            .raw_json
+            .as_deref()
+            .unwrap()
+            .contains("\"target\":7"),
+        true
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_pending_then_timeout_recovers_target_when_firmware_omits_it() {
+    let mut harness = ControllerHarness::new();
+    harness.queue_remote(HostCommand::Pulse {
+        ms: 25,
+        target: Some(8),
+    });
+    harness.receive_pty(&[
+        r#"{"ok":true,"action":"PENDING","msg_id":42,"ssr":0,"pulse_active":false,"watchdog_ms":0,"uptime_ms":1,"fault":""}"#,
+        r#"{"ok":false,"action":"TIMEOUT","msg_id":42,"error":"mesh timeout"}"#,
+    ]);
+
+    assert_eq!(harness.emitted_status().target, Some(8));
+    assert_eq!(harness.emitted_status().msg_id, Some(42));
+    assert!(!harness.room("8").unwrap().online);
+    assert_eq!(harness.pending_count(), 0);
+    assert_eq!(
+        harness.events()[0].raw_json.as_deref(),
+        Some("mesh timeout")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn host_timeout_without_terminal_line_clears_remote_and_unblocks_nodes() {
+    let mut harness = ControllerHarness::new();
+    harness.queue_remote(HostCommand::Watchdog {
+        ms: 5_000,
+        target: Some(9),
+    });
+    harness.receive_pty(&[r#"{"ok":true,"action":"PENDING","msg_id":43}"#]);
+    harness.queue_nodes();
+
+    harness.expire_remote();
+
+    assert_eq!(harness.emitted_status().target, Some(9));
+    assert_eq!(harness.emitted_status().action.as_deref(), Some("TIMEOUT"));
+    assert_eq!(harness.pending_count(), 0);
+    assert_eq!(
+        harness.next_command().as_deref(),
+        Some("{\"cmd\":\"NODES\"}")
+    );
+    assert!(!harness.room("9").unwrap().online);
+}
+
+#[test]
+fn debug_trace_sanitizer_keeps_target_metadata_and_redacts_secrets() {
+    let line = crate::controller::sanitize_debug_line(
+        r#"{"cmd":"PROVISION","role":"NODE","target":7,"network_key":"secret","nested":{"api_key":"hidden","state":1}}"#,
+    );
+
+    assert!(line.contains(r#""cmd":"PROVISION""#));
+    assert!(line.contains(r#""target":7"#));
+    assert!(line.contains(r#""network_key":"[REDACTED]""#));
+    assert!(line.contains(r#""api_key":"[REDACTED]""#));
+    assert!(line.contains(r#""state":1"#));
+    assert!(!line.contains("secret"));
+    assert!(!line.contains("hidden"));
+    assert_eq!(
+        crate::controller::sanitize_debug_line(
+            &HostCommand::Set {
+                state: 1,
+                target: Some(7),
+            }
+            .to_string()
+        ),
+        r#"{"cmd":"SET","state":1,"target":7}"#
+    );
+}
+
+#[test]
+fn master_rejects_local_output_commands_without_target() {
+    assert!(crate::controller::validate_command_role(
+        Some("MASTER"),
+        &HostCommand::Set {
+            state: 1,
+            target: None,
+        }
+    )
+    .is_err());
+    assert!(crate::controller::validate_command_role(
+        Some("MASTER"),
+        &HostCommand::Set {
+            state: 1,
+            target: Some(7),
+        }
+    )
+    .is_ok());
+    assert!(crate::controller::validate_command_role(
+        Some("NODE"),
+        &HostCommand::Set {
+            state: 1,
+            target: None,
+        }
+    )
+    .is_ok());
+}
+
+#[test]
+fn disconnected_transition_purges_pending_and_queued_commands() {
+    let harness = ControllerHarness::new();
+    harness.enqueue_for_test(101).unwrap();
+    assert_eq!(harness.queue_counts(), (1, 1));
+
+    harness.transition_to(ConnectionPhase::Backoff);
+
+    assert_eq!(harness.queue_counts(), (0, 0));
+}
+
+#[test]
+fn host_expiration_clears_every_elapsed_remote_command_in_one_tick() {
+    let mut harness = ControllerHarness::new();
+    harness.queue_remote(HostCommand::Set {
+        state: 1,
+        target: Some(101),
+    });
+    harness.queue_remote(HostCommand::Set {
+        state: 1,
+        target: Some(102),
+    });
+
+    let responses = harness.expire_remote_commands(2);
+
+    assert_eq!(responses.len(), 2);
+    assert!(responses
+        .iter()
+        .all(|response| response.action.as_deref() == Some("TIMEOUT")));
+    assert_eq!(harness.pending_count(), 0);
+    assert!(!harness.room("101").unwrap().online);
+    assert!(!harness.room("102").unwrap().online);
+}
+
+#[test]
+fn command_queue_rejects_item_65_with_clear_error() {
+    use crate::controller::MAX_QUEUED_COMMANDS;
+
+    let harness = ControllerHarness::new();
+    for target in 1..=MAX_QUEUED_COMMANDS {
+        harness.enqueue_for_test(target as u32).unwrap();
+    }
+
+    assert_eq!(
+        harness.enqueue_for_test(65).unwrap_err(),
+        "command queue full (max 64)"
+    );
+    assert_eq!(harness.queue_counts().1, MAX_QUEUED_COMMANDS);
+}
+
 #[test]
 fn host_commands_validate_bounds_and_serialize_ndjson() {
     assert_eq!(
@@ -276,6 +616,14 @@ fn host_commands_validate_bounds_and_serialize_ndjson() {
     }
     .validate()
     .is_ok());
+    assert_eq!(
+        HostCommand::SetInterval { ms: 5_000 }.ndjson(),
+        "{\"cmd\":\"SET_INTERVAL\",\"ms\":5000}\n"
+    );
+    assert!(HostCommand::SetInterval { ms: 1_999 }.validate().is_err());
+    assert!(HostCommand::SetInterval { ms: 2_000 }.validate().is_ok());
+    assert!(HostCommand::SetInterval { ms: 60_000 }.validate().is_ok());
+    assert!(HostCommand::SetInterval { ms: 60_001 }.validate().is_err());
 }
 
 #[test]
@@ -309,7 +657,10 @@ fn connection_logging_classifies_only_disconnect_and_reconnect_transitions() {
 fn settings_persist_and_connection_retry_events_are_filtered() {
     let storage = Storage::open_in_memory().unwrap();
     assert_eq!(storage.get_setting("watchdog_preference").unwrap(), "0");
+    assert_eq!(storage.get_setting("status_interval_ms").unwrap(), "5000");
     storage.set_setting("watchdog_preference", "15000").unwrap();
+    storage.set_setting("status_interval_ms", "7000").unwrap();
+    assert_eq!(storage.get_setting("status_interval_ms").unwrap(), "7000");
     storage
         .set_setting("last_connected_port", "/dev/ttyACM0")
         .unwrap();
@@ -326,7 +677,7 @@ fn settings_persist_and_connection_retry_events_are_filtered() {
             .collect::<Vec<_>>(),
         vec!["RECONNECT", "DISCONNECT"]
     );
-    assert_eq!(storage.list_settings().unwrap().len(), 3);
+    assert_eq!(storage.list_settings().unwrap().len(), 4);
 }
 
 #[test]
@@ -401,24 +752,24 @@ fn remote_and_provision_commands_match_exact_firmware_fields() {
 }
 
 #[test]
-fn room_migration_preserves_v1_events_and_tracks_reconciliation() {
+fn existing_database_preserves_events_and_tracks_reconciliation() {
     let directory = std::env::temp_dir().join(format!("ssr-phase2-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join("db.sqlite");
     {
         let connection = rusqlite::Connection::open(&path).unwrap();
-        connection.execute_batch("CREATE TABLE events (id INTEGER PRIMARY KEY, ts_utc TEXT NOT NULL, source TEXT NOT NULL, action TEXT NOT NULL, state INTEGER, pulse_ms INTEGER, watchdog_ms INTEGER, fault TEXT, raw_json TEXT); CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO events VALUES (1, 'old', 'user', 'SET', 1, NULL, NULL, NULL, NULL);").unwrap();
+        connection.execute_batch("CREATE TABLE events (id INTEGER PRIMARY KEY, ts_utc TEXT NOT NULL, source TEXT NOT NULL, action TEXT NOT NULL, state INTEGER, pulse_ms INTEGER, watchdog_ms INTEGER, fault TEXT, raw_json TEXT); CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE rooms (device_id TEXT PRIMARY KEY, device_name TEXT NOT NULL, desired_ssr INTEGER NOT NULL DEFAULT 0, reported_ssr INTEGER, rssi INTEGER, hops INTEGER, online INTEGER NOT NULL DEFAULT 0, last_seen_utc TEXT); INSERT INTO events VALUES (1, 'old', 'user', 'SET', 1, NULL, NULL, NULL, NULL); INSERT INTO rooms(device_id, device_name, desired_ssr, reported_ssr, online) VALUES ('7', 'Office', 1, 0, 1);").unwrap();
     }
     let storage = Storage::open(&path).unwrap();
     assert_eq!(storage.list_events(10).unwrap()[0].device_id, None);
     storage.set_desired_state("7", 1).unwrap();
     storage
-        .update_room_observation("7", 0, -55, 2, true)
+        .update_room_observation("7", 0, Some(-55), Some(2), true)
         .unwrap();
     let room = storage.get_room("7").unwrap().unwrap();
-    assert_eq!(room.desired_state, 1);
-    assert_eq!(room.last_known_state, Some(0));
+    assert_eq!(room.desired_ssr, 1);
+    assert_eq!(room.reported_ssr, Some(0));
     assert!(room.online);
     storage
         .insert_event(
@@ -436,5 +787,19 @@ fn room_migration_preserves_v1_events_and_tracks_reconciliation() {
         storage.list_events(10).unwrap()[0].device_id.as_deref(),
         Some("7")
     );
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[test]
+fn database_journal_mode_is_wal() {
+    let directory = std::env::temp_dir().join(format!("ssr-wal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("db.sqlite");
+    let storage = Storage::open(&path).unwrap();
+
+    assert_eq!(storage.journal_mode_for_test().unwrap(), "wal");
+
+    drop(storage);
     let _ = std::fs::remove_dir_all(directory);
 }

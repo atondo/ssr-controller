@@ -4,6 +4,8 @@ SSR Controller is a local Tauri v2 desktop application for controlling room ligh
 
 See the complete wiring and architecture layout in [docs/architecture-wiring.excalidraw](docs/architecture-wiring.excalidraw).
 
+Review [docs/deployment-hardware.md](docs/deployment-hardware.md) before installation, RF deployment, load selection, or maintenance.
+
 ## Architecture
 
 - `firmware/esp32/`: PlatformIO Arduino firmware for the ESP32-C3. It parses newline-delimited JSON (NDJSON), controls `GPIO4`, owns pulse and watchdog timing, and reports controller status.

@@ -56,8 +56,8 @@ export interface ControllerEvent {
 export interface Room {
   device_id: string
   device_name: string
-  desired_state: number
-  last_known_state: 0 | 1 | null
+  desired_ssr: number
+  reported_ssr: 0 | 1 | null
   rssi: number | null
   hops: number | null
   online: boolean
@@ -76,6 +76,8 @@ export interface ControllerListeners {
   status: (status: ControllerStatus) => void
   connection: (state: ConnectionState) => void
   fault: (fault: string) => void
+  rooms: (rooms: Room[]) => void
+  nodesError: (error: string) => void
 }
 
 export const controllerApi = {
@@ -86,6 +88,8 @@ export const controllerApi = {
   setState: (state: boolean) => invoke<void>('set_state', { state }),
   startPulse: (ms: number) => invoke<void>('start_pulse', { ms }),
   setWatchdog: (ms: number) => invoke<void>('set_watchdog', { ms }),
+  getStatusInterval: () => invoke<number>('get_status_interval'),
+  setStatusInterval: (ms: number) => invoke<void>('set_status_interval', { ms }),
   listEvents: (limit = 100) => invoke<ControllerEvent[]>('list_events', { limit }),
   listSettings: () => invoke<Array<[string, string]>>('list_settings'),
   listRooms: () => invoke<Room[]>('list_rooms'),
@@ -95,14 +99,23 @@ export const controllerApi = {
   startTargetPulse: (target: number, ms: number) => invoke<void>('start_target_pulse', { target, ms }),
   setTargetWatchdog: (target: number, ms: number) => invoke<void>('set_target_watchdog', { target, ms }),
   provisionUsb: (request: ProvisionRequest) => invoke<void>('provision_usb', { ...request }),
-  refreshNodes: () => invoke<void>('refresh_nodes'),
-  async subscribe(listeners: ControllerListeners): Promise<UnlistenFn> {
-    const unlisteners = await Promise.all([
+  refreshNodes: () => invoke<Room[]>('refresh_nodes'),
+  subscribe(listeners: ControllerListeners): Promise<UnlistenFn> {
+    let cancelled = false
+    const registrations = [
       listen<ControllerStatus>('controller-status', (event) => listeners.status(event.payload)),
       listen<ConnectionState>('connection-state', (event) => listeners.connection(event.payload)),
       listen<string>('controller-fault', (event) => listeners.fault(event.payload)),
-    ])
-    return () => unlisteners.forEach((unlisten) => unlisten())
+      listen<Room[]>('controller-rooms', (event) => listeners.rooms(event.payload)),
+      listen<string>('controller-nodes-error', (event) => listeners.nodesError(event.payload)),
+    ]
+    return Promise.all(registrations).then((unlisteners) => {
+      if (cancelled) unlisteners.forEach((unlisten) => unlisten())
+      return () => {
+        cancelled = true
+        unlisteners.forEach((unlisten) => unlisten())
+      }
+    })
   },
 }
 

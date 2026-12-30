@@ -1,7 +1,7 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 
-const MAX_LINE_LENGTH: usize = 512;
+const MAX_LINE_LENGTH: usize = 8192;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
@@ -25,6 +25,8 @@ pub enum ProtocolError {
     InvalidTarget,
     #[error("network key must be exactly 64 hexadecimal characters")]
     InvalidNetworkKey,
+    #[error("status interval must be 2000..60000 ms")]
+    InvalidStatusInterval,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -83,13 +85,41 @@ pub struct NodeInfoResponse {
     pub role: Option<String>,
 }
 
+fn deserialize_optional_number<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
+}
+
+fn deserialize_zero_or_one<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum State {
+        Number(u8),
+        Bool(bool),
+    }
+    Ok(match State::deserialize(deserializer)? {
+        State::Number(value) => value,
+        State::Bool(value) => u8::from(value),
+    })
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct Node {
     pub device_id: u32,
+    #[serde(default)]
     pub online: bool,
+    #[serde(default, deserialize_with = "deserialize_zero_or_one")]
     pub ssr: u8,
-    pub hops: u8,
-    pub rssi: i16,
+    #[serde(default, deserialize_with = "deserialize_optional_number")]
+    pub hops: Option<u8>,
+    #[serde(default, deserialize_with = "deserialize_optional_number")]
+    pub rssi: Option<i16>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -99,6 +129,28 @@ pub struct NodesResponse {
     pub nodes: Vec<Node>,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NodeUpdateEvent {
+    pub event: String,
+    pub device_id: u32,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default, deserialize_with = "deserialize_zero_or_one")]
+    pub ssr: u8,
+    #[serde(default, deserialize_with = "deserialize_optional_number")]
+    pub rssi: Option<i16>,
+    #[serde(default, deserialize_with = "deserialize_optional_number")]
+    pub hops: Option<u8>,
+}
+
+pub fn parse_node_update(line: &str) -> Result<NodeUpdateEvent, ProtocolError> {
+    let event: NodeUpdateEvent = serde_json::from_str(line)?;
+    if event.ssr > 1 {
+        return Err(ProtocolError::InvalidSsr(event.ssr));
+    }
+    Ok(event)
 }
 
 pub fn parse_response(line: &str) -> Result<Response, ProtocolError> {
@@ -145,6 +197,9 @@ pub enum HostCommand {
     },
     Nodes,
     NodeInfo,
+    SetInterval {
+        ms: u32,
+    },
     Provision {
         role: String,
         device_id: String,
@@ -170,6 +225,7 @@ impl fmt::Display for HostCommand {
             }
             Self::Nodes => serde_json::json!({"cmd":"NODES"}),
             Self::NodeInfo => serde_json::json!({"cmd":"NODE_INFO"}),
+            Self::SetInterval { ms } => serde_json::json!({"cmd":"SET_INTERVAL","ms":ms}),
             Self::Provision {
                 role,
                 device_id,
@@ -246,6 +302,10 @@ impl HostCommand {
                 }
             }
             Self::Nodes | Self::NodeInfo => {}
+            Self::SetInterval { ms } if !(2_000..=60_000).contains(ms) => {
+                return Err(ProtocolError::InvalidStatusInterval);
+            }
+            Self::SetInterval { .. } => {}
         }
         Ok(())
     }
