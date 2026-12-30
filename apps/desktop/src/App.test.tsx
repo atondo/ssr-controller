@@ -14,6 +14,15 @@ const mocks = vi.hoisted(() => ({
   setState: vi.fn(),
   startPulse: vi.fn(),
   setWatchdog: vi.fn(),
+  getStatus: vi.fn(),
+  listRooms: vi.fn(),
+  renameRoom: vi.fn(),
+  getTargetStatus: vi.fn(),
+  setTargetState: vi.fn(),
+  startTargetPulse: vi.fn(),
+  setTargetWatchdog: vi.fn(),
+  provisionUsb: vi.fn(),
+  refreshNodes: vi.fn(),
 }))
 
 vi.mock('./api', async (importOriginal) => {
@@ -56,6 +65,15 @@ beforeEach(() => {
   mocks.setState.mockResolvedValue(undefined)
   mocks.startPulse.mockResolvedValue(undefined)
   mocks.setWatchdog.mockResolvedValue(undefined)
+  mocks.getStatus.mockResolvedValue(status())
+  mocks.listRooms.mockResolvedValue([])
+  mocks.renameRoom.mockResolvedValue(undefined)
+  mocks.getTargetStatus.mockResolvedValue(undefined)
+  mocks.setTargetState.mockResolvedValue(undefined)
+  mocks.startTargetPulse.mockResolvedValue(undefined)
+  mocks.setTargetWatchdog.mockResolvedValue(undefined)
+  mocks.provisionUsb.mockResolvedValue(undefined)
+  mocks.refreshNodes.mockResolvedValue(undefined)
 })
 
 afterEach(() => {
@@ -78,6 +96,7 @@ describe('App', () => {
 
     expect(mocks.connect).toHaveBeenCalledWith(null)
     expect(screen.getByRole('switch', { name: 'Toggle SSR output' })).toBeEnabled()
+    expect(mocks.getStatus).toHaveBeenCalled()
 
     await userEvent.click(screen.getByRole('button', { name: 'Disconnect' }))
     expect(mocks.disconnect).toHaveBeenCalledOnce()
@@ -124,6 +143,40 @@ describe('App', () => {
     expect(mocks.connect).toHaveBeenCalledTimes(1)
     expect(mocks.disconnect).toHaveBeenCalledOnce()
     expect(screen.getByText('manually disconnected')).toBeInTheDocument()
+  })
+
+  it('renders and controls MASTER rooms with persisted names and event room', async () => {
+    const room = { device_id: '7', device_name: '7', desired_state: 0, last_known_state: 0 as const, rssi: -72, hops: 2, online: true, last_seen_utc: null }
+    mocks.listRooms.mockResolvedValue([room])
+    mocks.getStatus.mockResolvedValue(status({ role: 'MASTER' }))
+    mocks.listEvents.mockResolvedValue([{ id: 1, ts_utc: '2026-01-01T00:00:00Z', source: 'mesh', action: 'SET', state: 1, pulse_ms: null, watchdog_ms: null, fault: null, raw_json: null, device_id: '7' }])
+    await renderConnected()
+
+    await userEvent.clear(screen.getByLabelText('Room name for 7'))
+    await userEvent.type(screen.getByLabelText('Room name for 7'), 'Lobby')
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+    expect(mocks.renameRoom).toHaveBeenCalledWith(7, 'Lobby')
+    expect(screen.getByText('-72 dBm · Good signal · 2 hops')).toBeInTheDocument()
+    expect(screen.getByText('Hab 7')).toBeInTheDocument()
+
+    act(() => callbacks.status(status({ role: 'MASTER', target: 7, action: 'ACK', ssr: 1, rssi: -72, hops: 2 })))
+    expect(mocks.getTargetStatus).not.toHaveBeenCalled()
+  })
+
+  it('provisions a NODE without displaying or logging its key', async () => {
+    await renderConnected()
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: 'Provision USB device' }))
+    await user.click(screen.getByRole('combobox', { name: 'Provision role' }))
+    await user.click(await screen.findByRole('option', { name: 'NODE' }))
+    await user.clear(screen.getByLabelText('Device ID'))
+    await user.type(screen.getByLabelText('Device ID'), '7')
+    await user.type(screen.getByLabelText('Network key'), 'a'.repeat(64))
+    await user.click(screen.getByRole('button', { name: /^Provision$/ }))
+
+    expect(mocks.provisionUsb).toHaveBeenCalledWith({ role: 'NODE', device_id: '7', motel_id: 1, channel: 1, network_key: 'a'.repeat(64) })
+    expect(screen.getByRole('alert')).toHaveTextContent('NODE_INFO')
+    expect(screen.queryByText('a'.repeat(64))).not.toBeInTheDocument()
   })
 
   it('unlistens and ignores late callbacks on unmount', async () => {

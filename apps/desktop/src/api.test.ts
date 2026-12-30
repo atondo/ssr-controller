@@ -1,13 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { listen } = vi.hoisted(() => ({ listen: vi.fn() }))
+const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }))
 
+vi.mock('@tauri-apps/api/core', () => ({ invoke }))
 vi.mock('@tauri-apps/api/event', () => ({ listen }))
 
 import { controllerApi } from './api'
 
 describe('controllerApi.subscribe', () => {
-  beforeEach(() => listen.mockReset())
+  beforeEach(() => { listen.mockReset(); invoke.mockReset() })
 
   it('subscribes to controller events and unlistens all registrations', async () => {
     const unlisteners = [vi.fn(), vi.fn(), vi.fn()]
@@ -38,5 +39,29 @@ describe('controllerApi.subscribe', () => {
 
     stop()
     unlisteners.forEach((unlisten) => expect(unlisten).toHaveBeenCalledOnce())
+  })
+
+  it('invokes mesh commands with backend argument names and shapes', async () => {
+    invoke.mockResolvedValue(undefined)
+
+    await controllerApi.listRooms()
+    await controllerApi.renameRoom(7, 'Lobby')
+    await controllerApi.getTargetStatus(7)
+    await controllerApi.setTargetState(7, true)
+    await controllerApi.startTargetPulse(7, 1250)
+    await controllerApi.setTargetWatchdog(7, 5000)
+    await controllerApi.refreshNodes()
+    await controllerApi.provisionUsb({ role: 'NODE', device_id: '7', motel_id: 3, channel: 6, network_key: 'a'.repeat(64) })
+
+    expect(invoke.mock.calls).toEqual([
+      ['list_rooms'],
+      ['rename_room', { target: 7, deviceName: 'Lobby' }],
+      ['get_target_status', { target: 7 }],
+      ['set_target_state', { target: 7, state: true }],
+      ['start_target_pulse', { target: 7, ms: 1250 }],
+      ['set_target_watchdog', { target: 7, ms: 5000 }],
+      ['refresh_nodes'],
+      ['provision_usb', { role: 'NODE', device_id: '7', motel_id: 3, channel: 6, network_key: 'a'.repeat(64) }],
+    ])
   })
 })
