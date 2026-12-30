@@ -7,7 +7,7 @@ pub mod storage;
 use controller::{ConnectionState, Controller};
 use protocol::Response;
 use serial::PortCandidate;
-use storage::Event;
+use storage::{Event, Room};
 use tauri::{Manager, State};
 
 #[tauri::command]
@@ -64,6 +64,69 @@ fn list_settings(controller: State<'_, Controller>) -> Result<Vec<(String, Strin
         .map_err(|error| error.to_string())
 }
 
+#[tauri::command]
+fn list_rooms(controller: State<'_, Controller>) -> Result<Vec<Room>, String> {
+    controller.list_rooms()
+}
+
+#[tauri::command]
+fn rename_room(
+    controller: State<'_, Controller>,
+    target: u32,
+    device_name: String,
+) -> Result<(), String> {
+    controller.rename_room(target, device_name)
+}
+
+#[tauri::command]
+fn get_target_status(controller: State<'_, Controller>, target: u32) -> Result<(), String> {
+    controller.status_target(target)
+}
+
+#[tauri::command]
+fn set_target_state(
+    controller: State<'_, Controller>,
+    target: u32,
+    state: bool,
+) -> Result<(), String> {
+    controller.set_state_target(target, state)
+}
+
+#[tauri::command]
+fn start_target_pulse(
+    controller: State<'_, Controller>,
+    target: u32,
+    ms: u32,
+) -> Result<(), String> {
+    controller.pulse_target(target, ms)
+}
+
+#[tauri::command]
+fn set_target_watchdog(
+    controller: State<'_, Controller>,
+    target: u32,
+    ms: u32,
+) -> Result<(), String> {
+    controller.set_watchdog_target(target, ms)
+}
+
+#[tauri::command]
+fn provision_usb(
+    controller: State<'_, Controller>,
+    role: String,
+    device_id: String,
+    motel_id: u32,
+    channel: u8,
+    network_key: String,
+) -> Result<(), String> {
+    controller.provision_usb(role, device_id, motel_id, channel, network_key)
+}
+
+#[tauri::command]
+fn refresh_nodes(controller: State<'_, Controller>) -> Result<(), String> {
+    controller.refresh_nodes()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -88,6 +151,14 @@ pub fn run() {
             set_watchdog,
             list_events,
             list_settings,
+            list_rooms,
+            rename_room,
+            get_target_status,
+            set_target_state,
+            start_target_pulse,
+            set_target_watchdog,
+            provision_usb,
+            refresh_nodes,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

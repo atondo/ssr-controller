@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-const MAX_LINE_LENGTH: usize = 256;
+const MAX_LINE_LENGTH: usize = 512;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
@@ -21,27 +21,103 @@ pub enum ProtocolError {
     InvalidPulse,
     #[error("watchdog must be 0..60000 ms")]
     InvalidWatchdogCommand,
+    #[error("target must be greater than zero")]
+    InvalidTarget,
+    #[error("network key must be exactly 64 hexadecimal characters")]
+    InvalidNetworkKey,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Response {
     pub ok: bool,
-    pub ssr: u8,
-    pub pulse_active: bool,
-    pub watchdog_ms: u32,
-    pub uptime_ms: u64,
-    pub fault: String,
+    #[serde(default)]
+    pub ssr: Option<u8>,
+    #[serde(default)]
+    pub pulse_active: Option<bool>,
+    #[serde(default)]
+    pub watchdog_ms: Option<u32>,
+    #[serde(default)]
+    pub uptime_ms: Option<u64>,
+    #[serde(default)]
+    pub fault: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub device_id: Option<u32>,
+    #[serde(default)]
+    pub target: Option<u32>,
+    #[serde(default)]
+    pub rssi: Option<i16>,
+    #[serde(default)]
+    pub hops: Option<u8>,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub msg_id: Option<u32>,
+}
+
+impl Response {
+    pub fn ssr_value(&self) -> Option<u8> {
+        self.ssr
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.action.as_deref() == Some("PENDING")
+    }
+
+    pub fn is_timeout(&self) -> bool {
+        self.action.as_deref() == Some("TIMEOUT")
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self.action.as_deref(), Some("ACK" | "TIMEOUT"))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NodeInfoResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub role: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+pub struct Node {
+    pub device_id: u32,
+    pub online: bool,
+    pub ssr: u8,
+    pub hops: u8,
+    pub rssi: i16,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NodesResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub nodes: Vec<Node>,
+    #[serde(default)]
     pub error: Option<String>,
 }
 
 pub fn parse_response(line: &str) -> Result<Response, ProtocolError> {
     let response: Response = serde_json::from_str(line)?;
-    if response.ssr > 1 {
-        return Err(ProtocolError::InvalidSsr(response.ssr));
+    if response.ssr.is_some_and(|ssr| ssr > 1) {
+        return Err(ProtocolError::InvalidSsr(response.ssr.unwrap()));
     }
-    if response.watchdog_ms > 60_000 {
-        return Err(ProtocolError::InvalidWatchdog(response.watchdog_ms));
+    if response.watchdog_ms.is_some_and(|ms| ms > 60_000) {
+        return Err(ProtocolError::InvalidWatchdog(
+            response.watchdog_ms.unwrap(),
+        ));
+    }
+    Ok(response)
+}
+
+pub fn parse_nodes_response(line: &str) -> Result<NodesResponse, ProtocolError> {
+    let response: NodesResponse = serde_json::from_str(line)?;
+    if let Some(node) = response.nodes.iter().find(|node| node.ssr > 1) {
+        return Err(ProtocolError::InvalidSsr(node.ssr));
     }
     Ok(response)
 }
@@ -49,38 +125,152 @@ pub fn parse_response(line: &str) -> Result<Response, ProtocolError> {
 #[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum HostCommand {
-    Ping,
-    Status,
-    Set { state: u8 },
-    Pulse { ms: u32 },
-    Watchdog { ms: u32 },
+    Ping {
+        target: Option<u32>,
+    },
+    Status {
+        target: Option<u32>,
+    },
+    Set {
+        state: u8,
+        target: Option<u32>,
+    },
+    Pulse {
+        ms: u32,
+        target: Option<u32>,
+    },
+    Watchdog {
+        ms: u32,
+        target: Option<u32>,
+    },
+    Nodes,
+    NodeInfo,
+    Provision {
+        role: String,
+        device_id: String,
+        motel_id: u32,
+        channel: u8,
+        network_key: String,
+    },
 }
 
 impl fmt::Display for HostCommand {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let json = match self {
-            Self::Ping => serde_json::json!({"cmd":"PING"}),
-            Self::Status => serde_json::json!({"cmd":"STATUS"}),
-            Self::Set { state } => serde_json::json!({"cmd":"SET","state":state}),
-            Self::Pulse { ms } => serde_json::json!({"cmd":"PULSE","ms":ms}),
-            Self::Watchdog { ms } => serde_json::json!({"cmd":"WATCHDOG","ms":ms}),
+            Self::Ping { target } => command_json("PING", *target, None, None),
+            Self::Status { target } => command_json("STATUS", *target, None, None),
+            Self::Set { state, target } => {
+                command_json("SET", *target, Some(("state", (*state).into())), None)
+            }
+            Self::Pulse { ms, target } => {
+                command_json("PULSE", *target, Some(("ms", (*ms).into())), None)
+            }
+            Self::Watchdog { ms, target } => {
+                command_json("WATCHDOG", *target, Some(("ms", (*ms).into())), None)
+            }
+            Self::Nodes => serde_json::json!({"cmd":"NODES"}),
+            Self::NodeInfo => serde_json::json!({"cmd":"NODE_INFO"}),
+            Self::Provision {
+                role,
+                device_id,
+                motel_id,
+                channel,
+                network_key,
+            } => serde_json::json!({
+                "cmd":"PROVISION", "role":role, "device_id":device_id, "motel_id":motel_id,
+                "channel":channel, "network_key":network_key
+            }),
         };
         write!(formatter, "{json}")
     }
 }
 
+fn command_json(
+    cmd: &str,
+    target: Option<u32>,
+    field: Option<(&str, serde_json::Value)>,
+    _: Option<()>,
+) -> serde_json::Value {
+    let mut value = serde_json::json!({"cmd":cmd});
+    if let Some(target) = target {
+        value["target"] = target.into();
+    }
+    if let Some((name, field)) = field {
+        value[name] = field;
+    }
+    value
+}
+
 impl HostCommand {
     pub fn validate(&self) -> Result<(), ProtocolError> {
         match self {
-            Self::Set { state } if *state > 1 => Err(ProtocolError::InvalidState),
-            Self::Pulse { ms } if !(1..=600_000).contains(ms) => Err(ProtocolError::InvalidPulse),
-            Self::Watchdog { ms } if *ms > 60_000 => Err(ProtocolError::InvalidWatchdogCommand),
-            _ => Ok(()),
+            Self::Set { state, target } => {
+                validate_target(*target)?;
+                if *state > 1 {
+                    return Err(ProtocolError::InvalidState);
+                }
+            }
+            Self::Pulse { ms, target } => {
+                validate_target(*target)?;
+                if !(1..=600_000).contains(ms) {
+                    return Err(ProtocolError::InvalidPulse);
+                }
+            }
+            Self::Watchdog { ms, target } => {
+                validate_target(*target)?;
+                if *ms > 60_000 {
+                    return Err(ProtocolError::InvalidWatchdogCommand);
+                }
+            }
+            Self::Ping { target } | Self::Status { target } => validate_target(*target)?,
+            Self::Provision {
+                role,
+                device_id,
+                motel_id,
+                channel,
+                network_key,
+            } => {
+                if !matches!(role.as_str(), "MASTER" | "NODE")
+                    || device_id
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|id| *id > 0 && *id <= 0x7fff_ffff)
+                        .is_none()
+                    || *motel_id == 0
+                    || *motel_id > 0x7fff_ffff
+                    || !(1..=14).contains(channel)
+                    || network_key.len() != 64
+                    || !network_key.bytes().all(|byte| byte.is_ascii_hexdigit())
+                {
+                    return Err(ProtocolError::InvalidNetworkKey);
+                }
+            }
+            Self::Nodes | Self::NodeInfo => {}
+        }
+        Ok(())
+    }
+
+    pub fn target(&self) -> Option<u32> {
+        match self {
+            Self::Ping { target }
+            | Self::Status { target }
+            | Self::Set { target, .. }
+            | Self::Pulse { target, .. }
+            | Self::Watchdog { target, .. } => *target,
+            _ => None,
         }
     }
 
     pub fn ndjson(&self) -> String {
         format!("{self}\n")
+    }
+}
+
+fn validate_target(target: Option<u32>) -> Result<(), ProtocolError> {
+    if target == Some(0) {
+        Err(ProtocolError::InvalidTarget)
+    } else {
+        Ok(())
     }
 }
 

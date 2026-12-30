@@ -44,8 +44,20 @@ impl HardwarePort {
     }
 
     fn reset_best_effort(&mut self) {
-        let _ = write_command(self.port.as_mut(), &HostCommand::Set { state: 0 });
-        let _ = write_command(self.port.as_mut(), &HostCommand::Watchdog { ms: 0 });
+        let _ = write_command(
+            self.port.as_mut(),
+            &HostCommand::Set {
+                state: 0,
+                target: None,
+            },
+        );
+        let _ = write_command(
+            self.port.as_mut(),
+            &HostCommand::Watchdog {
+                ms: 0,
+                target: None,
+            },
+        );
         let _ = self.port.flush();
     }
 }
@@ -62,53 +74,86 @@ fn exercises_serial_protocol_safely() {
     let path = env::var("SSR_TEST_PORT").unwrap_or_else(|_| "/dev/ttyACM0".to_owned());
     let mut hardware = HardwarePort::open(&path);
 
-    let ping = hardware.command(&HostCommand::Ping);
+    let ping = hardware.command(&HostCommand::Ping { target: None });
     assert!(ping.ok, "PING failed: {}", ping.error.unwrap_or_default());
 
-    let initial = hardware.command(&HostCommand::Status);
+    let initial = hardware.command(&HostCommand::Status { target: None });
     assert!(initial.ok, "initial STATUS failed");
 
-    let set_off = hardware.command(&HostCommand::Set { state: 0 });
-    assert!(set_off.ok && set_off.ssr == 0, "SET 0 did not turn SSR off");
+    let set_off = hardware.command(&HostCommand::Set {
+        state: 0,
+        target: None,
+    });
+    assert!(
+        set_off.ok && set_off.ssr == Some(0),
+        "SET 0 did not turn SSR off"
+    );
 
-    let set_on = hardware.command(&HostCommand::Set { state: 1 });
-    assert!(set_on.ok && set_on.ssr == 1, "SET 1 did not turn SSR on");
+    let set_on = hardware.command(&HostCommand::Set {
+        state: 1,
+        target: None,
+    });
+    assert!(
+        set_on.ok && set_on.ssr == Some(1),
+        "SET 1 did not turn SSR on"
+    );
 
-    let set_off = hardware.command(&HostCommand::Set { state: 0 });
-    assert!(set_off.ok && set_off.ssr == 0, "SET 0 did not reset SSR");
+    let set_off = hardware.command(&HostCommand::Set {
+        state: 0,
+        target: None,
+    });
+    assert!(
+        set_off.ok && set_off.ssr == Some(0),
+        "SET 0 did not reset SSR"
+    );
 
-    let pulse = hardware.command(&HostCommand::Pulse { ms: 100 });
+    let pulse = hardware.command(&HostCommand::Pulse {
+        ms: 100,
+        target: None,
+    });
     assert!(pulse.ok, "PULSE 100 failed");
     std::thread::sleep(Duration::from_millis(150));
-    let after_pulse = hardware.command(&HostCommand::Status);
+    let after_pulse = hardware.command(&HostCommand::Status { target: None });
     assert!(
-        !after_pulse.pulse_active && after_pulse.ssr == 0,
+        after_pulse.pulse_active == Some(false) && after_pulse.ssr == Some(0),
         "pulse did not end safely"
     );
 
-    let watchdog = hardware.command(&HostCommand::Watchdog { ms: 500 });
+    let watchdog = hardware.command(&HostCommand::Watchdog {
+        ms: 500,
+        target: None,
+    });
     assert!(
-        watchdog.ok && watchdog.watchdog_ms == 500,
+        watchdog.ok && watchdog.watchdog_ms == Some(500),
         "WATCHDOG 500 failed"
     );
-    let watchdog_on = hardware.command(&HostCommand::Set { state: 1 });
+    let watchdog_on = hardware.command(&HostCommand::Set {
+        state: 1,
+        target: None,
+    });
     assert!(
-        watchdog_on.ok && watchdog_on.ssr == 1,
+        watchdog_on.ok && watchdog_on.ssr == Some(1),
         "SET 1 with watchdog failed"
     );
     std::thread::sleep(Duration::from_millis(700));
-    let watchdog_timeout = hardware.command(&HostCommand::Status);
+    let watchdog_timeout = hardware.command(&HostCommand::Status { target: None });
     assert!(
-        watchdog_timeout.ssr == 0,
-        "watchdog did not shut SSR off: {}",
+        watchdog_timeout.ssr == Some(0),
+        "watchdog did not shut SSR off: {:?}",
         watchdog_timeout.fault
     );
 
-    let reset = hardware.command(&HostCommand::Set { state: 0 });
-    assert!(reset.ok && reset.ssr == 0, "final SSR reset failed");
-    let watchdog_off = hardware.command(&HostCommand::Watchdog { ms: 0 });
+    let reset = hardware.command(&HostCommand::Set {
+        state: 0,
+        target: None,
+    });
+    assert!(reset.ok && reset.ssr == Some(0), "final SSR reset failed");
+    let watchdog_off = hardware.command(&HostCommand::Watchdog {
+        ms: 0,
+        target: None,
+    });
     assert!(
-        watchdog_off.ok && watchdog_off.watchdog_ms == 0,
+        watchdog_off.ok && watchdog_off.watchdog_ms == Some(0),
         "final watchdog reset failed"
     );
 }

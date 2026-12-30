@@ -1,5 +1,8 @@
 use crate::connection::{classify_connection_transition, ConnectionPhase, ReconnectState};
-use crate::protocol::{parse_response, HostCommand, NdjsonParser, Response};
+use crate::protocol::{
+    parse_nodes_response, parse_response, HostCommand, NdjsonParser, Node, NodeInfoResponse,
+    Response,
+};
 use crate::serial::{available_ports, open_port, rank_ports, write_command, PortCandidate};
 use crate::storage::Storage;
 use serde::Serialize;
@@ -25,6 +28,13 @@ enum WorkerCommand {
     ManualDisconnect,
 }
 
+#[derive(Clone, Debug)]
+struct QueuedCommand {
+    command: HostCommand,
+    log: bool,
+    msg_id: Option<u32>,
+}
+
 pub struct Controller {
     inner: Arc<Mutex<ControllerInner>>,
     storage: Arc<Storage>,
@@ -37,8 +47,9 @@ struct ControllerInner {
     connected_port: Option<String>,
     last_status: Option<Response>,
     error: Option<String>,
-    queued_commands: Vec<(HostCommand, bool)>,
-    pending_commands: Vec<(HostCommand, bool)>,
+    queued_commands: Vec<QueuedCommand>,
+    pending_commands: Vec<QueuedCommand>,
+    controller_role: Option<String>,
 }
 
 impl Controller {
@@ -59,6 +70,7 @@ impl Controller {
             error: None,
             queued_commands: Vec::new(),
             pending_commands: Vec::new(),
+            controller_role: None,
         }));
         let controller = Self {
             inner,
@@ -99,7 +111,7 @@ impl Controller {
     }
 
     pub fn status(&self) -> Result<Response, String> {
-        self.enqueue_command(HostCommand::Status, false)?;
+        self.enqueue_command(HostCommand::Status { target: None }, false)?;
         self.inner
             .lock()
             .map_err(|_| "Controller lock was poisoned")?
@@ -111,20 +123,83 @@ impl Controller {
     pub fn set_state(&self, state: bool) -> Result<(), String> {
         self.enqueue_user_command(HostCommand::Set {
             state: u8::from(state),
+            target: None,
         })
     }
 
     pub fn pulse(&self, ms: u32) -> Result<(), String> {
-        self.enqueue_user_command(HostCommand::Pulse { ms })
+        self.enqueue_user_command(HostCommand::Pulse { ms, target: None })
     }
 
     pub fn set_watchdog(&self, ms: u32) -> Result<(), String> {
-        let command = HostCommand::Watchdog { ms };
+        let command = HostCommand::Watchdog { ms, target: None };
         self.validate_user_command(&command)?;
         self.storage
             .set_setting("watchdog_preference", &ms.to_string())
             .map_err(|error| error.to_string())?;
         self.enqueue_command(command, true)
+    }
+
+    pub fn list_rooms(&self) -> Result<Vec<crate::storage::Room>, String> {
+        self.storage.list_rooms().map_err(|error| error.to_string())
+    }
+
+    pub fn rename_room(&self, target: u32, device_name: String) -> Result<(), String> {
+        self.storage
+            .rename_room(&target.to_string(), &device_name)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn status_target(&self, target: u32) -> Result<(), String> {
+        self.enqueue_user_command(HostCommand::Status {
+            target: Some(target),
+        })
+    }
+
+    pub fn set_state_target(&self, target: u32, state: bool) -> Result<(), String> {
+        let desired = u8::from(state);
+        self.storage
+            .set_desired_state(&target.to_string(), desired)
+            .map_err(|error| error.to_string())?;
+        self.enqueue_user_command(HostCommand::Set {
+            state: desired,
+            target: Some(target),
+        })
+    }
+
+    pub fn pulse_target(&self, target: u32, ms: u32) -> Result<(), String> {
+        self.enqueue_user_command(HostCommand::Pulse {
+            ms,
+            target: Some(target),
+        })
+    }
+
+    pub fn set_watchdog_target(&self, target: u32, ms: u32) -> Result<(), String> {
+        self.enqueue_user_command(HostCommand::Watchdog {
+            ms,
+            target: Some(target),
+        })
+    }
+
+    pub fn provision_usb(
+        &self,
+        role: String,
+        device_id: String,
+        motel_id: u32,
+        channel: u8,
+        network_key: String,
+    ) -> Result<(), String> {
+        self.enqueue_user_command(HostCommand::Provision {
+            role,
+            device_id,
+            motel_id,
+            channel,
+            network_key,
+        })
+    }
+
+    pub fn refresh_nodes(&self) -> Result<(), String> {
+        self.enqueue_command(HostCommand::Nodes, false)
     }
 
     fn enqueue_user_command(&self, command: HostCommand) -> Result<(), String> {
@@ -156,12 +231,16 @@ impl Controller {
             if inner
                 .last_status
                 .as_ref()
-                .is_some_and(|status| status.pulse_active)
+                .is_some_and(|status| status.pulse_active == Some(true))
             {
                 return Err("A pulse is already active".to_owned());
             }
         }
-        inner.queued_commands.push((command, log));
+        inner.queued_commands.push(QueuedCommand {
+            command,
+            log,
+            msg_id: None,
+        });
         Ok(())
     }
 
@@ -177,6 +256,7 @@ impl Controller {
                 inner.error = None;
                 inner.queued_commands.clear();
                 inner.pending_commands.clear();
+                inner.controller_role = None;
             }
             WorkerCommand::ManualDisconnect => {
                 inner.phase = ConnectionPhase::ManuallyDisconnected;
@@ -184,6 +264,7 @@ impl Controller {
                 inner.error = None;
                 inner.queued_commands.clear();
                 inner.pending_commands.clear();
+                inner.controller_role = None;
             }
         }
         Ok(ConnectionState {
@@ -261,25 +342,28 @@ fn worker_loop(app: AppHandle, inner: Arc<Mutex<ControllerInner>>, storage: Arc<
         if let Some(port) = serial.as_deref_mut() {
             let queued = if force_status {
                 force_status = false;
-                Some((HostCommand::Status, false))
-            } else {
-                inner.lock().map_or(None, |mut state| {
-                    (!state.queued_commands.is_empty()).then(|| state.queued_commands.remove(0))
+                Some(QueuedCommand {
+                    command: HostCommand::NodeInfo,
+                    log: false,
+                    msg_id: None,
                 })
+            } else {
+                take_next_command(&inner)
             };
-            if let Some((command, log)) = queued {
+            if let Some(queued) = queued {
+                let command = queued.command.clone();
                 match write_command(port, &command) {
                     Ok(()) => {
                         inner
                             .lock()
                             .expect("controller lock poisoned")
                             .pending_commands
-                            .push((command, log));
+                            .push(queued);
                     }
                     Err(error) => {
                         let message = error.to_string();
-                        if log {
-                            let _ = log_command(&storage, &command, true, Some(&message));
+                        if queued.log {
+                            let _ = log_command(&storage, &queued.command, true, Some(&message));
                         }
                         io_failed = Some(message);
                     }
@@ -292,8 +376,22 @@ fn worker_loop(app: AppHandle, inner: Arc<Mutex<ControllerInner>>, storage: Arc<
                     Ok(0) => {}
                     Ok(count) => {
                         for parsed in parser.push(&buffer[..count]) {
-                            match parsed.and_then(|line| parse_response(&line)) {
-                                Ok(response) => handle_response(&app, &inner, &storage, response),
+                            match parsed {
+                                Ok(line) => {
+                                    if let Ok(info) =
+                                        serde_json::from_str::<NodeInfoResponse>(&line)
+                                    {
+                                        if info.role.is_some() {
+                                            handle_node_info(&inner, info);
+                                        } else {
+                                            handle_regular_response(&app, &inner, &storage, &line);
+                                        }
+                                    } else if let Ok(nodes) = parse_nodes_response(&line) {
+                                        handle_nodes(&app, &inner, &storage, nodes.nodes);
+                                    } else {
+                                        handle_regular_response(&app, &inner, &storage, &line);
+                                    }
+                                }
                                 Err(error) => {
                                     log_pending_failure(&inner, &storage, &error.to_string());
                                     emit_error(&inner, &app, error.to_string());
@@ -449,51 +547,248 @@ fn emit_error(inner: &Arc<Mutex<ControllerInner>>, app: &AppHandle, error: Strin
     }
 }
 
+fn handle_regular_response(
+    app: &AppHandle,
+    inner: &Arc<Mutex<ControllerInner>>,
+    storage: &Storage,
+    line: &str,
+) {
+    match parse_response(line) {
+        Ok(response) => handle_response(app, inner, storage, response),
+        Err(error) => {
+            log_pending_failure(inner, storage, &error.to_string());
+            emit_error(inner, app, error.to_string());
+        }
+    }
+}
+
+fn handle_nodes(
+    app: &AppHandle,
+    inner: &Arc<Mutex<ControllerInner>>,
+    storage: &Storage,
+    nodes: Vec<Node>,
+) {
+    if !inner
+        .lock()
+        .is_ok_and(|state| state.controller_role.as_deref() == Some("MASTER"))
+    {
+        return;
+    }
+    for node in nodes {
+        reconcile_room(
+            app,
+            inner,
+            storage,
+            &node.device_id.to_string(),
+            node.ssr,
+            node.rssi,
+            node.hops,
+            node.online,
+        );
+    }
+}
+
+fn handle_node_info(inner: &Arc<Mutex<ControllerInner>>, info: NodeInfoResponse) {
+    if let Ok(mut state) = inner.lock() {
+        state.controller_role = info.role;
+        if !state.pending_commands.is_empty() {
+            state.pending_commands.remove(0);
+        }
+        state.queued_commands.insert(
+            0,
+            QueuedCommand {
+                command: HostCommand::Status { target: None },
+                log: false,
+                msg_id: None,
+            },
+        );
+    }
+}
+
 fn handle_response(
     app: &AppHandle,
     inner: &Arc<Mutex<ControllerInner>>,
     storage: &Storage,
     response: Response,
 ) {
-    let raw = serde_json::to_string(&response).ok();
-    let pending = inner.lock().ok().and_then(|mut state| {
-        (!state.pending_commands.is_empty()).then(|| state.pending_commands.remove(0))
-    });
-    if response.ok {
-        if let Some((command, log)) = pending.as_ref() {
-            let _ = log_command(storage, command, *log, raw.as_deref());
-        }
-    } else if let Some((command, log)) = pending.as_ref() {
-        let error = response
-            .error
-            .as_deref()
-            .unwrap_or("Firmware rejected command");
-        let _ = log_command(storage, command, *log, Some(error));
+    if response.is_pending() {
+        bind_pending_msg_id(inner, response.msg_id);
+        return;
     }
-    if !response.fault.is_empty() {
+    if response.target.is_some() && !response.is_terminal() {
+        eprintln!(
+            "Ignoring non-terminal remote response without ACK/TIMEOUT action: msg_id={:?}",
+            response.msg_id
+        );
+        return;
+    }
+
+    let raw = serde_json::to_string(&response).ok();
+    let pending = take_pending(inner, response.msg_id);
+    if let Some(pending) = pending.as_ref() {
+        if response.ok {
+            let _ = log_command(storage, &pending.command, pending.log, raw.as_deref());
+        } else {
+            let error = response
+                .error
+                .as_deref()
+                .unwrap_or("Firmware rejected command");
+            let _ = log_command(storage, &pending.command, pending.log, Some(error));
+        }
+    }
+
+    if pending.is_some()
+        && inner
+            .lock()
+            .is_ok_and(|state| state.controller_role.as_deref() == Some("MASTER"))
+    {
+        if let (Some(target), Some(ssr), Some(rssi), Some(hops)) =
+            (response.target, response.ssr, response.rssi, response.hops)
+        {
+            reconcile_room(
+                app,
+                inner,
+                storage,
+                &target.to_string(),
+                ssr,
+                rssi,
+                hops,
+                true,
+            );
+        }
+    }
+    let fault = response.fault.as_deref().unwrap_or_default();
+    if !fault.is_empty() {
+        let device_id = response.target.map(|id| id.to_string());
         let _ = storage.insert_event(
             "firmware",
             "FAULT",
-            Some(response.ssr.into()),
+            response.ssr.map(i64::from),
             None,
-            Some(response.watchdog_ms.into()),
-            Some(&response.fault),
+            response.watchdog_ms.map(i64::from),
+            Some(fault),
             raw.as_deref(),
+            device_id.as_deref(),
         );
-        let _ = app.emit("controller-fault", &response.fault);
+        let _ = app.emit("controller-fault", fault);
     }
-    if let Ok(mut state) = inner.lock() {
-        state.last_status = Some(response.clone());
+    if response.target.is_none() {
+        if let Ok(mut state) = inner.lock() {
+            state.last_status = Some(response.clone());
+        }
     }
     let _ = app.emit("controller-status", response);
 }
 
+fn reconcile_room(
+    _app: &AppHandle,
+    inner: &Arc<Mutex<ControllerInner>>,
+    storage: &Storage,
+    device_id: &str,
+    ssr: u8,
+    rssi: i16,
+    hops: u8,
+    online: bool,
+) {
+    let _ = storage.update_room_observation(device_id, ssr, rssi, hops, online);
+    let needs_reconcile = storage
+        .get_room(device_id)
+        .ok()
+        .flatten()
+        .is_some_and(|room| online && room.desired_state == 1 && room.last_known_state == Some(0));
+    if !needs_reconcile {
+        return;
+    }
+    let target = device_id.parse::<u32>().ok();
+    if let (Some(target), Ok(mut state)) = (target, inner.lock()) {
+        let already_queued = state.queued_commands.iter().chain(state.pending_commands.iter()).any(|item| {
+            matches!(item.command, HostCommand::Set { state: 1, target: Some(id) } if id == target)
+        });
+        if !already_queued {
+            state.queued_commands.push(QueuedCommand {
+                command: HostCommand::Set {
+                    state: 1,
+                    target: Some(target),
+                },
+                log: true,
+                msg_id: None,
+            });
+            let _ = storage.insert_event(
+                "reconcile",
+                "SET",
+                Some(1),
+                None,
+                None,
+                None,
+                None,
+                Some(device_id),
+            );
+        }
+    }
+}
+
+fn take_next_command(inner: &Arc<Mutex<ControllerInner>>) -> Option<QueuedCommand> {
+    let mut state = inner.lock().ok()?;
+    if state
+        .pending_commands
+        .iter()
+        .any(|item| item.command.target().is_some())
+    {
+        return state
+            .queued_commands
+            .iter()
+            .position(|item| item.command.target().is_none())
+            .map(|index| state.queued_commands.remove(index));
+    }
+    (!state.queued_commands.is_empty()).then(|| state.queued_commands.remove(0))
+}
+
+fn bind_pending_msg_id(inner: &Arc<Mutex<ControllerInner>>, msg_id: Option<u32>) {
+    let Some(msg_id) = msg_id else {
+        eprintln!("Ignoring remote PENDING without msg_id");
+        return;
+    };
+    let Ok(mut state) = inner.lock() else { return };
+    let Some(index) = state
+        .pending_commands
+        .iter()
+        .position(|item| item.command.target().is_some())
+    else {
+        eprintln!("Ignoring unmatched remote PENDING msg_id={msg_id}");
+        return;
+    };
+    state.pending_commands[index].msg_id = Some(msg_id);
+}
+
+fn take_pending(inner: &Arc<Mutex<ControllerInner>>, msg_id: Option<u32>) -> Option<QueuedCommand> {
+    let mut state = inner.lock().ok()?;
+    if let Some(index) = msg_id.and_then(|id| {
+        state
+            .pending_commands
+            .iter()
+            .position(|item| item.msg_id == Some(id))
+    }) {
+        return Some(state.pending_commands.remove(index));
+    }
+    let index = msg_id.is_none().then(|| {
+        state
+            .pending_commands
+            .iter()
+            .position(|item| item.msg_id.is_none())
+    })??;
+    Some(state.pending_commands.remove(index))
+}
+
 fn log_pending_failure(inner: &Arc<Mutex<ControllerInner>>, storage: &Storage, error: &str) {
     let pending = inner.lock().ok().and_then(|mut state| {
-        (!state.pending_commands.is_empty()).then(|| state.pending_commands.remove(0))
+        let index = state
+            .pending_commands
+            .iter()
+            .position(|item| item.msg_id.is_none())?;
+        Some(state.pending_commands.remove(index))
     });
-    if let Some((command, log)) = pending {
-        let _ = log_command(storage, &command, log, Some(error));
+    if let Some(pending) = pending {
+        let _ = log_command(storage, &pending.command, pending.log, Some(error));
     }
 }
 
@@ -507,10 +802,19 @@ fn log_command(
         return Ok(());
     }
     let (action, state, pulse_ms, watchdog_ms) = match command {
-        HostCommand::Set { state } => ("SET", Some(i64::from(*state)), None, None),
-        HostCommand::Pulse { ms } => ("PULSE", None, Some(i64::from(*ms)), None),
-        HostCommand::Watchdog { ms } => ("WATCHDOG", None, None, Some(i64::from(*ms))),
+        HostCommand::Set { state, .. } => ("SET", Some(i64::from(*state)), None, None),
+        HostCommand::Pulse { ms, .. } => ("PULSE", None, Some(i64::from(*ms)), None),
+        HostCommand::Watchdog { ms, .. } => ("WATCHDOG", None, None, Some(i64::from(*ms))),
         _ => return Ok(()),
     };
-    storage.insert_event("user", action, state, pulse_ms, watchdog_ms, None, raw)
+    storage.insert_event(
+        "user",
+        action,
+        state,
+        pulse_ms,
+        watchdog_ms,
+        None,
+        raw,
+        command.target().map(|id| id.to_string()).as_deref(),
+    )
 }

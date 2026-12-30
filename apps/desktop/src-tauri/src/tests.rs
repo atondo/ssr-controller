@@ -76,7 +76,7 @@ fn port_ranking_prefers_saved_port_then_serial_then_exact_usb_then_other() {
 fn parser_accepts_complete_protocol_response_and_rejects_invalid_ranges() {
     let response = parse_response(r#"{"ok":true,"ssr":1,"pulse_active":false,"watchdog_ms":5000,"uptime_ms":1234,"fault":""}"#).unwrap();
     assert!(response.ok);
-    assert_eq!(response.ssr, 1);
+    assert_eq!(response.ssr, Some(1));
     assert!(matches!(
         parse_response(
             r#"{"ok":true,"ssr":2,"pulse_active":false,"watchdog_ms":0,"uptime_ms":1,"fault":""}"#
@@ -173,7 +173,7 @@ fn serialport_pty_transports_ndjson_without_toggling_modem_control() {
     let (mut peer, slave) = serialport::TTYPort::pair().expect("PTY pair");
     let path = slave.name().expect("PTY slave path");
     let mut opened = open_port(&path).expect("open PTY");
-    write_command(opened.as_mut(), &HostCommand::Ping).expect("write command");
+    write_command(opened.as_mut(), &HostCommand::Ping { target: None }).expect("write command");
 
     let mut command = [0; 32];
     let count = peer.read(&mut command).expect("read command from PTY");
@@ -224,18 +224,58 @@ fn serialport_pty_disconnect_returns_clean_eof() {
 
 #[test]
 fn host_commands_validate_bounds_and_serialize_ndjson() {
-    assert_eq!(HostCommand::Ping.ndjson(), "{\"cmd\":\"PING\"}\n");
-    assert_eq!(HostCommand::Status.ndjson(), "{\"cmd\":\"STATUS\"}\n");
     assert_eq!(
-        HostCommand::Set { state: 1 }.ndjson(),
+        HostCommand::Ping { target: None }.ndjson(),
+        "{\"cmd\":\"PING\"}\n"
+    );
+    assert_eq!(
+        HostCommand::Status { target: None }.ndjson(),
+        "{\"cmd\":\"STATUS\"}\n"
+    );
+    assert_eq!(
+        HostCommand::Set {
+            state: 1,
+            target: None
+        }
+        .ndjson(),
         "{\"cmd\":\"SET\",\"state\":1}\n"
     );
-    assert!(HostCommand::Set { state: 2 }.validate().is_err());
-    assert!(HostCommand::Pulse { ms: 0 }.validate().is_err());
-    assert!(HostCommand::Pulse { ms: 600_001 }.validate().is_err());
-    assert!(HostCommand::Pulse { ms: 600_000 }.validate().is_ok());
-    assert!(HostCommand::Watchdog { ms: 60_001 }.validate().is_err());
-    assert!(HostCommand::Watchdog { ms: 60_000 }.validate().is_ok());
+    assert!(HostCommand::Set {
+        state: 2,
+        target: None
+    }
+    .validate()
+    .is_err());
+    assert!(HostCommand::Pulse {
+        ms: 0,
+        target: None
+    }
+    .validate()
+    .is_err());
+    assert!(HostCommand::Pulse {
+        ms: 600_001,
+        target: None
+    }
+    .validate()
+    .is_err());
+    assert!(HostCommand::Pulse {
+        ms: 600_000,
+        target: None
+    }
+    .validate()
+    .is_ok());
+    assert!(HostCommand::Watchdog {
+        ms: 60_001,
+        target: None
+    }
+    .validate()
+    .is_err());
+    assert!(HostCommand::Watchdog {
+        ms: 60_000,
+        target: None
+    }
+    .validate()
+    .is_ok());
 }
 
 #[test]
@@ -293,10 +333,10 @@ fn settings_persist_and_connection_retry_events_are_filtered() {
 fn event_rows_preserve_only_context_for_each_command() {
     let storage = Storage::open_in_memory().unwrap();
     storage
-        .insert_event("user", "SET", Some(1), None, None, None, None)
+        .insert_event("user", "SET", Some(1), None, None, None, None, Some("7"))
         .unwrap();
     storage
-        .insert_event("user", "PULSE", None, Some(25), None, None, None)
+        .insert_event("user", "PULSE", None, Some(25), None, None, None, None)
         .unwrap();
     storage
         .insert_event(
@@ -307,6 +347,7 @@ fn event_rows_preserve_only_context_for_each_command() {
             Some(5000),
             Some("watchdog"),
             Some("{}"),
+            None,
         )
         .unwrap();
     let events = storage.list_events(10).unwrap();
@@ -315,4 +356,85 @@ fn event_rows_preserve_only_context_for_each_command() {
     assert_eq!(events[1].pulse_ms, Some(25));
     assert_eq!(events[0].fault.as_deref(), Some("watchdog"));
     assert_eq!(events[0].raw_json.as_deref(), Some("{}"));
+}
+
+#[test]
+fn pending_and_ack_are_correlated_without_terminating_on_pending() {
+    let pending = parse_response(r#"{"ok":true,"action":"PENDING","msg_id":41,"ssr":0,"pulse_active":false,"watchdog_ms":0,"uptime_ms":1,"fault":""}"#).unwrap();
+    assert!(pending.is_pending());
+    assert!(!pending.is_terminal());
+    let ack = parse_response(r#"{"ok":true,"action":"ACK","msg_id":41,"target":7,"rssi":-60,"hops":1,"ssr":1,"pulse_active":false,"watchdog_ms":0,"uptime_ms":2,"fault":""}"#).unwrap();
+    assert!(ack.is_terminal());
+    assert_eq!(ack.msg_id, Some(41));
+    assert_eq!(ack.target, Some(7));
+}
+
+#[test]
+fn remote_and_provision_commands_match_exact_firmware_fields() {
+    assert_eq!(
+        HostCommand::Set {
+            state: 1,
+            target: Some(7)
+        }
+        .ndjson(),
+        "{\"cmd\":\"SET\",\"state\":1,\"target\":7}\n"
+    );
+    let command = HostCommand::Provision {
+        role: "NODE".to_owned(),
+        device_id: "7".to_owned(),
+        motel_id: 12,
+        channel: 6,
+        network_key: "01".repeat(32),
+    };
+    let text = command.ndjson();
+    assert!(text.contains("\"device_id\":\"7\""));
+    assert!(text.contains("\"motel_id\":12"));
+    assert!(text.contains("\"channel\":6"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&text)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .len(),
+        6
+    );
+}
+
+#[test]
+fn room_migration_preserves_v1_events_and_tracks_reconciliation() {
+    let directory = std::env::temp_dir().join(format!("ssr-phase2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("db.sqlite");
+    {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection.execute_batch("CREATE TABLE events (id INTEGER PRIMARY KEY, ts_utc TEXT NOT NULL, source TEXT NOT NULL, action TEXT NOT NULL, state INTEGER, pulse_ms INTEGER, watchdog_ms INTEGER, fault TEXT, raw_json TEXT); CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO events VALUES (1, 'old', 'user', 'SET', 1, NULL, NULL, NULL, NULL);").unwrap();
+    }
+    let storage = Storage::open(&path).unwrap();
+    assert_eq!(storage.list_events(10).unwrap()[0].device_id, None);
+    storage.set_desired_state("7", 1).unwrap();
+    storage
+        .update_room_observation("7", 0, -55, 2, true)
+        .unwrap();
+    let room = storage.get_room("7").unwrap().unwrap();
+    assert_eq!(room.desired_state, 1);
+    assert_eq!(room.last_known_state, Some(0));
+    assert!(room.online);
+    storage
+        .insert_event(
+            "reconcile",
+            "SET",
+            Some(1),
+            None,
+            None,
+            None,
+            None,
+            Some("7"),
+        )
+        .unwrap();
+    assert_eq!(
+        storage.list_events(10).unwrap()[0].device_id.as_deref(),
+        Some("7")
+    );
+    let _ = std::fs::remove_dir_all(directory);
 }
