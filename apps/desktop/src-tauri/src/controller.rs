@@ -1062,6 +1062,25 @@ fn handle_response(
             let _ = log_command(storage, &pending.command, pending.log, Some(error));
         }
     }
+    if response.is_timeout() {
+        let device_id = response.target.map(|id| id.to_string());
+        let detail = match (response.msg_id, response.error.as_deref()) {
+            (Some(msg_id), Some(error)) => format!("{error}; msg_id={msg_id}"),
+            (Some(msg_id), None) => format!("msg_id={msg_id}"),
+            (None, Some(error)) => error.to_owned(),
+            (None, None) => "Remote command timed out".to_owned(),
+        };
+        let _ = storage.insert_event(
+            "firmware",
+            "TIMEOUT",
+            None,
+            None,
+            None,
+            Some(&detail),
+            raw.as_deref(),
+            device_id.as_deref(),
+        );
+    }
 
     if pending.is_some()
         && inner
@@ -1295,6 +1314,25 @@ impl ControllerHarness {
                 &pending.command,
                 pending.log,
                 if response.ok { raw.as_deref() } else { error },
+            );
+        }
+        if response.is_timeout() {
+            let device_id = response.target.map(|id| id.to_string());
+            let detail = match (response.msg_id, response.error.as_deref()) {
+                (Some(msg_id), Some(error)) => format!("{error}; msg_id={msg_id}"),
+                (Some(msg_id), None) => format!("msg_id={msg_id}"),
+                (None, Some(error)) => error.to_owned(),
+                (None, None) => "Remote command timed out".to_owned(),
+            };
+            let _ = self.storage.insert_event(
+                "firmware",
+                "TIMEOUT",
+                None,
+                None,
+                None,
+                Some(&detail),
+                raw.as_deref(),
+                device_id.as_deref(),
             );
         }
         if let Some(target) = response.target {

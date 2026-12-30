@@ -430,10 +430,60 @@ fn remote_pending_then_timeout_recovers_target_when_firmware_omits_it() {
     assert_eq!(harness.emitted_status().msg_id, Some(42));
     assert!(!harness.room("8").unwrap().online);
     assert_eq!(harness.pending_count(), 0);
-    assert_eq!(
-        harness.events()[0].raw_json.as_deref(),
-        Some("mesh timeout")
-    );
+    let timeout = harness
+        .events()
+        .into_iter()
+        .find(|event| event.action == "TIMEOUT")
+        .expect("remote TIMEOUT event");
+    assert_eq!(timeout.device_id.as_deref(), Some("8"));
+    assert!(timeout
+        .fault
+        .as_deref()
+        .is_some_and(|error| error.contains("msg_id=42")));
+    assert!(timeout
+        .raw_json
+        .as_deref()
+        .is_some_and(|raw| raw.contains("42") && raw.contains("8")));
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_timeout_is_correlated_in_storage_while_nominal_ack_is_not() {
+    let mut harness = ControllerHarness::new();
+    harness.queue_remote(HostCommand::Set {
+        state: 1,
+        target: Some(8),
+    });
+    harness.receive_pty(&[
+        r#"{"ok":true,"action":"PENDING","msg_id":42,"target":8}"#,
+        r#"{"ok":false,"action":"TIMEOUT","msg_id":42,"target":8,"error":"mesh timeout"}"#,
+    ]);
+
+    let timeout = harness
+        .events()
+        .into_iter()
+        .find(|event| event.action == "TIMEOUT")
+        .expect("remote TIMEOUT event");
+    assert_eq!(timeout.device_id.as_deref(), Some("8"));
+    assert!(timeout
+        .fault
+        .as_deref()
+        .is_some_and(|error| error.contains("msg_id=42")));
+    assert!(timeout
+        .raw_json
+        .as_deref()
+        .is_some_and(|raw| raw.contains("42") && raw.contains("8")));
+
+    harness.queue_remote(HostCommand::Set {
+        state: 1,
+        target: Some(9),
+    });
+    harness.receive_pty(&[
+        r#"{"ok":true,"action":"PENDING","msg_id":43,"target":9}"#,
+        r#"{"ok":true,"action":"ACK","msg_id":43,"target":9,"ssr":1,"rssi":-60,"hops":1}"#,
+    ]);
+
+    assert!(!harness.events().iter().any(|event| event.action == "ACK"));
 }
 
 #[cfg(unix)]
