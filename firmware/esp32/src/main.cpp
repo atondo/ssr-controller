@@ -6,6 +6,7 @@
 #include <esp_now.h>
 #include <esp_random.h>
 #include <esp_task_wdt.h>
+#include <esp_wifi.h>
 #include <psa/crypto.h>
 
 #include <string.h>
@@ -599,6 +600,11 @@ void onReceive(const esp_now_recv_info_t* info, const uint8_t* data, int length)
 bool startRadio() {
   if (!provisioned) return false;
   WiFi.mode(WIFI_STA);
+  const esp_err_t powerSaveResult = esp_wifi_set_ps(WIFI_PS_NONE);
+  // Mains-powered nodes avoid modem sleep and RX jitter in ESP-NOW.
+  if (powerSaveResult != ESP_OK) {
+    Serial.println("{\"ok\":false,\"error\":\"Wi-Fi power-save configuration failed\"}");
+  }
   WiFi.setChannel(channel);
   if (esp_now_init() != ESP_OK) return false;
   if (esp_now_register_recv_cb(onReceive) != ESP_OK) return false;
